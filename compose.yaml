@@ -1,0 +1,89 @@
+name: agentflow-local-v1
+
+services:
+  agentflow-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: agentflow
+      POSTGRES_DB: agentflow
+      POSTGRES_PASSWORD: ${AGENTFLOW_DB_PASSWORD:-agentflow_local_dev}
+    ports:
+      - "127.0.0.1:15434:5432"
+    volumes:
+      - agentflow_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentflow"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  odoo-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: odoo
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: ${ODOO_DB_PASSWORD:-odoo_local_dev}
+    volumes:
+      - odoo_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U odoo"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  odoo:
+    image: odoo:20.0
+    depends_on:
+      odoo-db:
+        condition: service_healthy
+    environment:
+      HOST: odoo-db
+      USER: odoo
+      PASSWORD: ${ODOO_DB_PASSWORD:-odoo_local_dev}
+    ports:
+      - "127.0.0.1:18069:8069"
+    volumes:
+      - odoo_data:/var/lib/odoo
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.1
+    command: ["start-dev", "--hostname=http://localhost:18181"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD:-admin_local_dev}
+    ports:
+      - "127.0.0.1:18181:8080"
+
+  agentflow-api:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    depends_on:
+      agentflow-db:
+        condition: service_healthy
+    environment:
+      AGENTFLOW_ENV: ${AGENTFLOW_ENV:-development}
+      AGENTFLOW_AUTH_MODE: ${AGENTFLOW_AUTH_MODE:-dev}
+      AGENTFLOW_ODOO_BACKEND: ${AGENTFLOW_ODOO_BACKEND:-dev}
+      AGENTFLOW_DB_URL: postgresql://agentflow:${AGENTFLOW_DB_PASSWORD:-agentflow_local_dev}@agentflow-db:5432/agentflow
+      AGENTFLOW_GPUFLOW_STATE_DIR: /var/lib/agentflow/gpuflow
+      ODOO_URL: http://odoo:8069
+      ODOO_PUBLIC_URL: http://127.0.0.1:18069
+      ODOO_DATABASE: agentflow_erp
+      DOCFLOW_URL: ${DOCFLOW_URL:-http://host.docker.internal:14000}
+      RAGFLOW_URL: ${RAGFLOW_URL:-http://host.docker.internal:14100}
+      AGENTFLOW_LLM_PROVIDER: ${AGENTFLOW_LLM_PROVIDER:-ollama}
+      AGENTFLOW_LLM_URL: ${AGENTFLOW_LLM_URL:-http://host.docker.internal:11434}
+      AGENTFLOW_LLM_MODEL: ${AGENTFLOW_LLM_MODEL:-qwen2.5:7b-instruct-q4_K_M}
+      AGENTFLOW_ENABLE_LIVE_LLM: ${AGENTFLOW_ENABLE_LIVE_LLM:-0}
+    ports:
+      - "127.0.0.1:14200:14200"
+    volumes:
+      - agentflow_gpu_state:/var/lib/agentflow/gpuflow
+
+volumes:
+  agentflow_pg:
+  odoo_pg:
+  odoo_data:
+  agentflow_gpu_state:

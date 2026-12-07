@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentflow"
+version = "0.1.0"
+description = "Human-in-the-loop Odoo ERP operations agent service orchestrated on GPUFlow with grounded DocFlow and RagFlow evidence"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.12"
+authors = [{ name = "Deniz Eryilmaz" }]
+dependencies = [
+    "fastapi>=0.120.0",
+    "uvicorn>=0.34.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.8.0",
+    "httpx>=0.28.0",
+    "gpuflow>=0.3.0",
+]
+
+[project.optional-dependencies]
+postgres = [
+    "sqlalchemy>=2.0.36",
+    "asyncpg>=0.30.0",
+]
+observability = [
+    "opentelemetry-api>=1.29.0",
+    "opentelemetry-sdk>=1.29.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+    "mypy>=1.14.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", ".", "../gpuflow/src", "../ragflow/src", "../docflow/src"]
+asyncio_mode = "auto"
+
+[tool.mypy]
+mypy_path = ["src", "../gpuflow/src"]
+python_version = "3.12"
+ignore_missing_imports = true
+warn_unused_configs = true
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = "gpuflow.*"
+follow_imports = "silent"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

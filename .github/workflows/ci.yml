@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "https://github.com/DenizEryilmaz/GPUFlow/releases/download/v0.3.0/gpuflow-0.3.0-py3-none-any.whl"
+          python -m pip install "fastapi>=0.120.0" "uvicorn>=0.34.0" "pydantic>=2.10.0" "pydantic-settings>=2.8.0" "httpx>=0.28.0" "python-multipart>=0.0.9"
+          python -m pip install "pytest>=8.3.0" "pytest-asyncio>=0.25.0" "mypy>=1.14.0"
+          python -m pip install --no-deps -e .
+
+      - name: Type check with mypy
+        run: python -m mypy src
+
+      - name: Run unit, HITL, and GPUFlow test suite
+        run: python -m pytest tests -v
+
+      - name: Verify OpenAPI 3.1 schema export
+        run: python scripts/export_openapi.py
