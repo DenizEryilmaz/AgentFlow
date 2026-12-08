@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import date, timedelta
+
 import httpx
 import pytest
 
@@ -128,7 +130,7 @@ async def test_four_eyes_hitl_approval_human_edit_diff_and_duplicate_activity_pr
                 "target_model": draft["target_model"],
                 "target_id": draft["target_id"],
                 "assignee_id": 12,  # Edited from 11 -> 12
-                "deadline": "2026-12-10",  # Edited from 2026-12-09 -> 2026-12-10
+                "deadline": (date.today() + timedelta(days=3)).isoformat(),
                 "summary": "Uzman düzeltmesi: INV/2026/0501 için finans müdürü arama görevi",
                 "citation_ids": [],
             },
@@ -149,7 +151,7 @@ async def test_four_eyes_hitl_approval_human_edit_diff_and_duplicate_activity_pr
                 "target_model": "account.move",
                 "target_id": 501,
                 "assignee_id": 12,
-                "deadline": "2026-12-10",
+                "deadline": (date.today() + timedelta(days=3)).isoformat(),
                 "summary": "Farklı özet",
             },
         )
@@ -220,7 +222,7 @@ async def test_snapshot_drift_blocks_stale_write_and_network_crash_prevents_doub
                     "target_model": "account.move",
                     "target_id": 502,
                     "assignee_id": 12,
-                    "deadline": "2026-12-12",
+                    "deadline": (date.today() + timedelta(days=5)).isoformat(),
                     "summary": "EUR fatura tahsilat araması",
                 },
             )
@@ -256,7 +258,7 @@ async def test_snapshot_drift_blocks_stale_write_and_network_crash_prevents_doub
                     "target_model": "account.move",
                     "target_id": 503,
                     "assignee_id": 12,
-                    "deadline": "2026-12-14",
+                    "deadline": (date.today() + timedelta(days=7)).isoformat(),
                     "summary": "Marmara Lojistik takip araması",
                 },
             )

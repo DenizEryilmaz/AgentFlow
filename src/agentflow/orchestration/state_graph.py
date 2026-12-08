@@ -33,6 +33,7 @@ from agentflow.integrations.http_clients import RagFlowHttpClient
 from agentflow.math.finance import (
     DeterministicFinanceCalculator,
     extract_contract_unit_prices,
+    extract_percentages,
     extract_policy_thresholds,
     to_decimal,
 )
@@ -92,7 +93,11 @@ class PlaybookStateGraph:
         self.llm = llm_client or ConstrainedLocalLlmClient()
         self.calc = DeterministicFinanceCalculator()
         self.policy = PolicyEngine()
-        self.reference_date = reference_date or date(2026, 12, 7)
+        self._reference_date = reference_date
+
+    @property
+    def reference_date(self) -> date:
+        return self._reference_date or date.today()
 
     def _save_checkpoint(
         self,
@@ -128,6 +133,7 @@ class PlaybookStateGraph:
     ) -> AgentRun:
         self.policy.assert_company_access(principal, req.company_id)
         await self.odoo.verify_identity(principal, req.company_id)
+        analysis_date = self._reference_date or run.created_at.astimezone().date()
 
         guard = LoopGuard(max_steps=6)
         guard.traces.extend(run.tool_traces)
@@ -158,7 +164,7 @@ class PlaybookStateGraph:
             req.rag_corpus_id
             or run.rag_corpus_id
             or (thread.pinned_rag_corpus_id if thread else None)
-            or self.bridge.get_company_corpus_id(req.company_id)
+            or self.bridge.get_company_corpus_id(principal, req.company_id)
         )
         pinned_snapshot_id = run.rag_snapshot_id or (thread.pinned_rag_snapshot_id if thread else None)
 
@@ -255,7 +261,7 @@ class PlaybookStateGraph:
                 overdue_invoices = await self.odoo.list_overdue_invoices(
                     principal,
                     req.company_id,
-                    reference_date=self.reference_date,
+                    reference_date=analysis_date,
                     partner_id=resolved_partner_id,
                     invoice_id=req.target_record_id,
                 )
@@ -395,6 +401,8 @@ class PlaybookStateGraph:
                     company_id=req.company_id,
                     raw_citations=raw_cits,
                 )
+                if rag_status == "ok" and self._has_policy_percentage_conflict(verified_citations):
+                    rag_status = "conflict"
                 guard.record_step(
                     node_name="gather_erp_and_rag",
                     tool_name="ragflow_retrieve_evidence",
@@ -486,7 +494,7 @@ class PlaybookStateGraph:
 
         if run.playbook in ("collections_receivables", "general_ops"):
             fin_summary = self.calc.summarize_overdue_invoices(
-                overdue_invoices, reference_date=self.reference_date
+                overdue_invoices, reference_date=analysis_date
             )
         elif run.playbook == "payables_contract_check":
             contract_prices = extract_contract_unit_prices(quotes)
@@ -497,15 +505,19 @@ class PlaybookStateGraph:
             )
         elif run.playbook == "sales_policy_gate" and sales_order is not None:
             thresholds = extract_policy_thresholds(quotes)
-            p_limit = (
-                to_decimal(sales_partner["credit_limit"])
-                if sales_partner and sales_partner.get("credit_limit") is not None
-                else thresholds.get("credit_limit")
-            )
+            erp_limit = sales_partner.get("credit_limit") if sales_partner else None
+            p_limit: Decimal | None
+            if erp_limit is not None and to_decimal(erp_limit) > 0 and sales_partner:
+                p_limit = to_decimal(erp_limit)
+                credit_currency = sales_partner.get("credit_currency") or sales_order.get("currency")
+            else:
+                p_limit = thresholds.get("credit_limit")
+                credit_currency = thresholds.get("credit_currency")
             fin_summary = self.calc.evaluate_sales_credit_gate(
                 order=sales_order,
                 open_invoices=overdue_invoices,
                 partner_credit_limit=p_limit,
+                credit_limit_currency=credit_currency,
                 max_policy_discount_pct=thresholds.get("max_discount_pct"),
             )
 
@@ -632,6 +644,20 @@ class PlaybookStateGraph:
         emit_event("run_completed", {"status": run.status, "model_mode": run.model_mode})
         return run
 
+    def _has_policy_percentage_conflict(self, citations: list[EvidenceCitation]) -> bool:
+        # Check competing revisions of the same policy if the retriever did not
+        # recognize a natural-language percentage as a structured value.
+        families: dict[str, dict[UUID, set[Decimal]]] = {}
+        for citation in citations:
+            binding = self.bridge.get_binding_by_source(citation.source_id)
+            if binding is None or not binding.document_family or not binding.doc_type.endswith("_policy"):
+                continue
+            percentages = extract_percentages(citation.quote)
+            if percentages:
+                revisions = families.setdefault(binding.document_family, {})
+                revisions.setdefault(citation.source_id, set()).update(percentages)
+        return any(len({frozenset(values) for values in revisions.values()}) > 1 for revisions in families.values())
+
     def _render_verified_prose(
         self,
         *,
@@ -660,20 +686,30 @@ class PlaybookStateGraph:
         elif playbook == "payables_contract_check":
             if fin.line_discrepancies:
                 for d in fin.line_discrepancies:
+                    direction = "fazla faturalama" if to_decimal(d.total_overcharge) > 0 else "eksik faturalama"
                     lines.append(
                         f"**Birim Fiyat Sapması (`{d.product_code}`):** Fatura birim fiyatı **{d.billed_unit_price} {d.currency}**, "
                         f"referans ({d.reference_source}) fiyatı **{d.reference_unit_price} {d.currency}** "
-                        f"(Fark: `{d.unit_delta} {d.currency}` × `{d.quantity}` adet = **{d.total_overcharge} {d.currency}** fazla faturalama)."
+                        f"(Fark: `{d.unit_delta} {d.currency}` × `{d.quantity}` adet = **{d.total_overcharge} {d.currency}**, {direction})."
                     )
-            else:
+            elif fin.compared_price_lines:
                 totals = ", ".join(f"{v} {k}" for k, v in sorted(fin.totals_by_currency.items()))
-                lines.append(f"İncelenen tedarikçi faturası toplamı: **{totals}**; birim fiyat sapması saptanmadı.")
+                lines.append(f"Fatura toplamı: **{totals}**. Karşılaştırılabilen {fin.compared_price_lines} satırda fiyat sapması saptanmadı.")
+            if not fin.compared_price_lines:
+                lines.append("Birim fiyat karşılaştırması için yeterli fatura satırı veya fiyat dayanağı bulunamadı.")
+            elif fin.unverified_price_items:
+                lines.append(f"{fin.unverified_price_items} kalem için fiyat karşılaştırması doğrulanamadı.")
 
         elif playbook == "sales_policy_gate":
-            lines.append(
-                f"Açık alacak: **{fin.open_receivables_total or '0.00'}** + Sipariş: **{fin.order_amount or '0.00'}** "
-                f"= Toplam risk: **{fin.projected_exposure or '0.00'}** (Kredi limiti: **{fin.credit_limit or 'Tanımsız'}**)."
-            )
+            if fin.credit_comparison_incomplete:
+                lines.append("Para birimleri farklı olduğu için kredi limiti karşılaştırması tamamlanamadı.")
+            if fin.projected_exposure is not None:
+                lines.append(
+                    f"Açık alacak: **{fin.open_receivables_total}** + Sipariş: **{fin.order_amount}** "
+                    f"= Toplam risk: **{fin.projected_exposure}** (Kredi limiti: **{fin.credit_limit or 'Tanımsız'}**)."
+                )
+            if fin.requested_discount_pct is None:
+                lines.append("Sipariş satırlarından iskonto doğrulanamadı.")
             if fin.credit_exceeded_by:
                 lines.append(f"- **Kredi Limiti Aşımı:** **{fin.credit_exceeded_by}** tutarında limit aşımı var.")
             if fin.discount_exceeded_by_pct:

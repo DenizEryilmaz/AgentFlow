@@ -228,11 +228,12 @@ class RagFlowHttpClient:
         *,
         bearer_token: str,
         company_id: int,
+        scope_id: str,
         docflow_base_url: str,
         quality_policy: str = "allow_flagged",
         traceparent: str | None = None,
     ) -> dict[str, Any]:
-        code = f"COMPANY-{company_id}-OPS"
+        code = f"COMPANY-{company_id}-{scope_id}-OPS"
         existing = await self.list_corpora(bearer_token=bearer_token, traceparent=traceparent)
         for corp in existing:
             if str(corp.get("code", "")).upper() == code.upper():

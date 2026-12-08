@@ -321,15 +321,15 @@ def create_app(
             "auto_execute_enabled": AUTO_EXECUTE_ENABLED,
         }
 
-    @app.get("/readyz")
-    async def readyz() -> dict[str, Any]:
-        if not app.state.ready:
+    @app.get("/readyz", response_model=None)
+    async def readyz() -> dict[str, Any] | JSONResponse:
+        if not app.state.ready or (svc.state_store is not None and not svc.state_store.writer_ready):
             return JSONResponse(status_code=503, content={"ready": False, "service": "agentflow"})
         return {"ready": True, "service": "agentflow", "hitl_enforced": not AUTO_EXECUTE_ENABLED}
 
     @app.get("/ui", response_class=HTMLResponse)
     async def operator_console() -> HTMLResponse:
-        return HTMLResponse(OPERATOR_CONSOLE_HTML)
+        return HTMLResponse(OPERATOR_CONSOLE_HTML.replace('data-auth-mode="dev"', f'data-auth-mode="{auth_mode}"'))
 
     @app.get("/v1/me")
     async def me(principal: PrincipalBinding = Depends(get_principal)) -> dict[str, Any]:
@@ -469,21 +469,21 @@ def create_app(
         run_id: UUID,
         principal: PrincipalBinding = Depends(get_principal),
     ) -> AgentRun:
-        return svc.get_run(principal, run_id)
+        return await svc.get_run(principal, run_id)
 
     @app.get("/v1/runs/{run_id}/checkpoints", response_model=list[AgentCheckpoint])
     async def get_run_checkpoints_endpoint(
         run_id: UUID,
         principal: PrincipalBinding = Depends(get_principal),
     ) -> list[AgentCheckpoint]:
-        return svc.get_run_checkpoints(principal, run_id)
+        return await svc.get_run_checkpoints(principal, run_id)
 
     @app.get("/v1/runs/{run_id}/events")
     async def stream_run_events_endpoint(
         run_id: UUID,
         principal: PrincipalBinding = Depends(get_principal),
     ) -> StreamingResponse:
-        events = svc.get_run_events(principal, run_id)
+        events = await svc.get_run_events(principal, run_id)
 
         async def _sse_gen() -> AsyncIterator[str]:
             for ev in events:
@@ -527,7 +527,7 @@ def create_app(
         proposal_id: UUID,
         principal: PrincipalBinding = Depends(get_principal),
     ) -> ActionProposal:
-        return svc.get_proposal(principal, proposal_id)
+        return await svc.get_proposal(principal, proposal_id)
 
     @app.post("/v1/proposals/{proposal_id}/revisions", status_code=201, response_model=ActionProposal)
     async def revise_proposal_endpoint(
@@ -549,7 +549,7 @@ def create_app(
     async def list_approvals_endpoint(
         principal: PrincipalBinding = Depends(get_principal),
     ) -> list[ActionProposal]:
-        return svc.list_pending_approvals(principal)
+        return await svc.list_pending_approvals(principal)
 
     @app.post("/v1/proposals/{proposal_id}/approve", response_model=ApprovalActionResponse)
     async def approve_proposal_endpoint(
@@ -591,7 +591,7 @@ def create_app(
         job_id: UUID,
         principal: PrincipalBinding = Depends(get_principal),
     ) -> ExecutionJob:
-        return svc.get_execution(principal, job_id)
+        return await svc.get_execution(principal, job_id)
 
     @app.post("/v1/executions/{job_id}/resolve", response_model=ExecutionJob)
     async def resolve_execution_endpoint(

@@ -1,0 +1,123 @@
+"""Opt-in JSON-2 integration test for the disposable Odoo fixture."""
+
+from datetime import date, timedelta
+import json
+import os
+from pathlib import Path
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import httpx
+import pytest
+
+from agentflow.api.app import create_app
+from agentflow.core.state_store import PostgresStateStore
+from agentflow.domain.contracts import PrincipalBinding
+from agentflow.erp.odoo_client import OdooJson2Client
+from agentflow.service import AgentFlowService
+
+
+async def test_live_odoo_finance_approval_and_verified_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    raw_fixture = os.getenv("AGENTFLOW_LIVE_FIXTURE_JSON")
+    if not raw_fixture:
+        pytest.skip("Use the isolated Odoo smoke fixture to enable this test.")
+    fixture = json.loads(raw_fixture)
+    assert fixture["database"] == "agentflow_smoke"
+    url = os.getenv("AGENTFLOW_LIVE_ODOO_URL", "http://127.0.0.1:18069")
+    company_id = fixture["company_id"]
+    principals = {}
+    for role, data in fixture["actors"].items():
+        key_ref = f"smoke_{role}"
+        monkeypatch.setenv(f"ODOO_API_KEY_{key_ref.upper()}", data["key"])
+        principals[role] = PrincipalBinding(
+            subject=role, name=role, tenant_id="odoo-smoke", odoo_uid=data["uid"], key_ref=key_ref,
+            companies=[company_id], approve_companies=[company_id], odoo_url=url, odoo_database=fixture["database"],
+        )
+
+    backend = OdooJson2Client(odoo_url=url)
+    service = AgentFlowService(principals_by_token=principals, odoo=backend, gpuflow_state_dir=tmp_path)
+    app = create_app(service=service, principals=principals)
+
+    def headers(role: str) -> dict[str, str]:
+        return {"Authorization": f"Bearer {role}", "Idempotency-Key": str(uuid4())}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agentflow.test") as client:
+        payables = await client.post("/v1/runs", headers=headers("maker"), json={
+            "question": "Compare unit prices on the vendor bill", "company_id": company_id,
+            "playbook": "payables_contract_check", "target_record_id": fixture["bill_id"],
+        })
+        assert payables.status_code == 202, payables.text
+        result = payables.json()
+        assert result["status"] == "completed"
+        line = result["financial_summary"]["line_discrepancies"][0]
+        assert line["reference_source"] == "purchase_order"
+        assert line["total_overcharge"] == "50.00"
+
+        sales = await client.post("/v1/runs", headers=headers("maker"), json={
+            "question": "Check open exposure and sales discount", "company_id": company_id,
+            "playbook": "sales_policy_gate", "target_record_id": fixture["sale_id"],
+        })
+        assert sales.status_code == 202, sales.text
+        finance = sales.json()["financial_summary"]
+        assert finance["open_receivables_total"] == "80.00"
+        assert finance["requested_discount_pct"] == "15.00"
+
+        proposal = await client.post("/v1/proposals", headers=headers("maker"), json={
+            "company_id": company_id, "run_id": result["run_id"], "target_model": "account.move",
+            "target_id": fixture["bill_id"], "action_type": "odoo.mail_activity.create",
+            "deadline": (date.today() + timedelta(days=2)).isoformat(),
+            "summary": f"AgentFlow smoke {uuid4().hex[:10]}",
+        })
+        assert proposal.status_code == 201, proposal.text
+        draft = proposal.json()
+        approve_path = f"/v1/proposals/{draft['proposal_id']}/approve"
+        decision = {"version": draft["version"], "digest": draft["digest"]}
+        self_approval = await client.post(approve_path, headers=headers("maker"), json=decision)
+        assert self_approval.status_code == 403
+        approval = await client.post(approve_path, headers=headers("checker"), json=decision)
+        assert approval.status_code == 200, approval.text
+        execution = approval.json()["execution"]
+        assert execution["state"] == "COMPLETED", execution
+        assert execution["external_model"] == "mail.activity"
+        assert execution["external_id"] > 0
+
+        assert await backend.verify_action(
+            principals["maker"], company_id, external_model="mail.activity", external_id=execution["external_id"],
+            expected_values=draft["odoo_write_values"],
+        )
+
+        note = await client.post("/v1/proposals", headers=headers("maker"), json={
+            "company_id": company_id, "target_model": "account.move", "target_id": fixture["bill_id"],
+            "action_type": "odoo.internal_note.post", "summary": f"Internal smoke note {uuid4().hex[:10]}",
+        })
+        assert note.status_code == 201, note.text
+        note_draft = note.json()
+        note_response = await client.post(
+            f"/v1/proposals/{note_draft['proposal_id']}/approve", headers=headers("checker"),
+            json={"version": note_draft["version"], "digest": note_draft["digest"]},
+        )
+        assert note_response.status_code == 200, note_response.text
+        note_execution = note_response.json()["execution"]
+        assert note_execution["state"] == "COMPLETED", note_execution
+        assert note_execution["external_model"] == "mail.message"
+
+
+async def test_postgres_snapshot_survives_restart_and_rejects_a_second_writer() -> None:
+    url = os.getenv("AGENTFLOW_SMOKE_STATE_DB_URL")
+    if not url:
+        pytest.skip("Use the isolated AgentFlow smoke PostgreSQL database to enable this test.")
+    assert urlsplit(url).path == "/agentflow_smoke"
+    first = PostgresStateStore(url)
+    second = PostgresStateStore(url)
+    label = str(uuid4())
+    try:
+        await first.initialize()
+        await first.save({"smoke": label})
+        with pytest.raises(RuntimeError, match="already has an active writer"):
+            await second.initialize()
+        await first.close()
+        await second.initialize()
+        assert await second.load() == {"smoke": label}
+    finally:
+        await first.close()
+        await second.close()

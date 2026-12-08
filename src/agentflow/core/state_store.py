@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncConnection
 
 
 class PostgresStateStore:
@@ -27,19 +30,38 @@ class PostgresStateStore:
             url = "postgresql+asyncpg://" + url.removeprefix("postgresql://")
         self._engine = create_async_engine(url, pool_pre_ping=True)
         self._text = text
+        self._writer_connection: AsyncConnection | None = None
+
+    @property
+    def writer_ready(self) -> bool:
+        return self._writer_connection is not None and not self._writer_connection.invalidated
 
     async def initialize(self) -> None:
-        async with self._engine.begin() as conn:
-            await conn.execute(
-                self._text(
-                    "CREATE TABLE IF NOT EXISTS agentflow_state ("
-                    "state_key VARCHAR(64) PRIMARY KEY, payload TEXT NOT NULL, "
-                    "updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"
-                )
-            )
+        if self._writer_connection is not None:
+            return
+        conn = await self._engine.connect()
+        try:
+            acquired = await conn.scalar(self._text("SELECT pg_try_advisory_lock(19381033, 1)"))
+            if not acquired:
+                raise RuntimeError("AgentFlow state already has an active writer. Use one API process.")
+            await conn.execute(self._text(
+                "CREATE TABLE IF NOT EXISTS agentflow_state ("
+                "state_key VARCHAR(64) PRIMARY KEY, payload TEXT NOT NULL, "
+                "updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"
+            ))
+            await conn.commit()
+        except BaseException:
+            # Invalidation closes the physical session and releases its advisory lock.
+            await conn.invalidate()
+            await conn.close()
+            raise
+        self._writer_connection = conn
 
     async def load(self) -> dict[str, Any] | None:
-        async with self._engine.connect() as conn:
+        conn = self._writer_connection
+        if conn is None or conn.invalidated:
+            raise RuntimeError("AgentFlow state writer lock is unavailable.")
+        async with conn.begin():
             result = await conn.execute(
                 self._text("SELECT payload FROM agentflow_state WHERE state_key = 'service'")
             )
@@ -48,7 +70,10 @@ class PostgresStateStore:
 
     async def save(self, state: dict[str, Any]) -> None:
         payload = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
-        async with self._engine.begin() as conn:
+        conn = self._writer_connection
+        if conn is None or conn.invalidated:
+            raise RuntimeError("AgentFlow state writer lock is unavailable.")
+        async with conn.begin():
             await conn.execute(
                 self._text(
                     "INSERT INTO agentflow_state (state_key, payload, updated_at) "
@@ -60,6 +85,10 @@ class PostgresStateStore:
             )
 
     async def close(self) -> None:
+        if self._writer_connection is not None:
+            await self._writer_connection.invalidate()
+            await self._writer_connection.close()
+            self._writer_connection = None
         await self._engine.dispose()
 
 

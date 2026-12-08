@@ -32,11 +32,13 @@ class DurableProposalWorker:
         principal_lookup: Callable[[str], PrincipalBinding | None],
         audit_sink: Callable[[UUID, str, str, str], None],
         durable_checkpoint: Callable[[], Awaitable[None]] | None = None,
+        validate_evidence: Callable[[PrincipalBinding, ActionProposal], Awaitable[None]] | None = None,
     ) -> None:
         self.odoo = odoo
         self.principal_lookup = principal_lookup
         self.audit_sink = audit_sink
         self.durable_checkpoint = durable_checkpoint
+        self.validate_evidence = validate_evidence
         self.policy = PolicyEngine()
 
     def _transition(
@@ -52,8 +54,7 @@ class DurableProposalWorker:
     ) -> None:
         now = utc_now()
         job.state = new_state
-        if reason:
-            job.reason = reason
+        job.reason = reason
         if external_model:
             job.external_model = external_model
         if external_id is not None:
@@ -71,6 +72,7 @@ class DurableProposalWorker:
         job: ExecutionJob,
         proposal: ActionProposal,
         decision: ApprovalDecision | None,
+        resource_scope: tuple[str, str, str] | None,
         now: datetime | None = None,
     ) -> ExecutionJob:
         assert_hitl_invariant()
@@ -89,7 +91,11 @@ class DurableProposalWorker:
 
         owner_principal = self.principal_lookup(proposal.owner)
         approver_principal = self.principal_lookup(proposal.approver or "") if proposal.approver else None
-        if owner_principal is None or approver_principal is None:
+        if (
+            owner_principal is None or approver_principal is None or resource_scope is None
+            or owner_principal.resource_scope != resource_scope
+            or approver_principal.resource_scope != resource_scope
+        ):
             self._transition(
                 job,
                 proposal,
@@ -142,6 +148,8 @@ class DurableProposalWorker:
                 or decision.version != proposal.version
                 or job.version != proposal.version
                 or decision.actor != proposal.approver
+                or owner_principal.odoo_uid != proposal.owner_odoo_uid
+                or approver_principal.odoo_uid != decision.actor_odoo_uid
                 or decision.digest != proposal.digest
                 or proposal.expires_at <= current_time
             ):
@@ -174,6 +182,13 @@ class DurableProposalWorker:
 
             self.policy.assert_company_access(approver_principal, proposal.company_id, require_approve=True)
             self.policy.assert_company_access(owner_principal, proposal.company_id)
+            await self.odoo.verify_identity(approver_principal, proposal.company_id)
+            await self.odoo.get_record_snapshot(
+                approver_principal, proposal.company_id, model=proposal.target_model, res_id=proposal.target_id,
+            )
+            if self.validate_evidence is not None:
+                await self.validate_evidence(owner_principal, proposal)
+                await self.validate_evidence(approver_principal, proposal)
 
             # Live ERP Snapshot Drift detection!
             live_snapshot = await self.odoo.get_record_snapshot(
@@ -247,7 +262,9 @@ class DurableProposalWorker:
             external_model=ext_model,
             external_id=ext_id,
         )
-        return await self.process_job(job=job, proposal=proposal, decision=decision, now=current_time)
+        if self.durable_checkpoint is not None:
+            await self.durable_checkpoint()
+        return await self.process_job(job=job, proposal=proposal, decision=decision, resource_scope=resource_scope, now=current_time)
 
     async def resolve_by_human(
         self,

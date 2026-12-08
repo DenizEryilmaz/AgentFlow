@@ -101,6 +101,7 @@ class AgentFlowService:
             principal_lookup=lambda subj: self.principals_by_subject.get(subj),
             audit_sink=self._record_audit,
             durable_checkpoint=self.persist_state,
+            validate_evidence=self._validate_execution_evidence,
         )
 
         self._threads: dict[UUID, AgentThread] = {}
@@ -113,7 +114,8 @@ class AgentFlowService:
         self._decisions: dict[tuple[UUID, int], ApprovalDecision] = {}
         self._jobs: dict[UUID, ExecutionJob] = {}
         self._audit_log: list[dict[str, Any]] = []
-        self._idempotency: dict[tuple[str, str, str], tuple[str, Any]] = {}
+        self._resource_scopes: dict[UUID, tuple[str, str, str]] = {}
+        self._idempotency: dict[tuple[tuple[str, str, str], str, str, str], tuple[str, Any]] = {}
         self.state_store = state_store
         self._persist_lock = asyncio.Lock()
         self._job_worker_lock = asyncio.Lock()
@@ -135,6 +137,7 @@ class AgentFlowService:
                 "decisions": self._decisions,
                 "jobs": self._jobs,
                 "audit_log": self._audit_log,
+                "resource_scopes": self._resource_scopes,
                 "idempotency": self._idempotency,
                 "bridge": self.bridge.dump_state(),
             }
@@ -152,6 +155,7 @@ class AgentFlowService:
         self._decisions = restored.get("decisions", {})
         self._jobs = restored.get("jobs", {})
         self._audit_log = restored.get("audit_log", [])
+        self._resource_scopes = restored.get("resource_scopes", {})
         self._idempotency = restored.get("idempotency", {})
         self.bridge.restore_state(restored.get("bridge", {}))
 
@@ -188,7 +192,7 @@ class AgentFlowService:
     def _check_idempotency(
         self,
         *,
-        actor: str,
+        principal: PrincipalBinding,
         route: str,
         idempotency_key: str | None,
         payload: Any,
@@ -201,7 +205,7 @@ class AgentFlowService:
                 "Durum değiştiren isteklerde en az 6 karakterlik `Idempotency-Key` başlığı zorunludur.",
             )
         digest = canonical_digest({"route": route, "payload": payload})
-        key = (actor, route, idempotency_key.strip())
+        key = (principal.resource_scope, principal.subject, route, idempotency_key.strip())
         saved = self._idempotency.get(key)
         if saved is not None:
             saved_digest, saved_response = saved
@@ -218,13 +222,40 @@ class AgentFlowService:
     def _save_idempotency(
         self,
         *,
-        actor: str,
+        principal: PrincipalBinding,
         route: str,
         idempotency_key: str,
         digest: str,
         response: Any,
     ) -> None:
-        self._idempotency[(actor, route, idempotency_key.strip())] = (digest, response)
+        self._idempotency[(principal.resource_scope, principal.subject, route, idempotency_key.strip())] = (digest, response)
+
+    def _assert_resource_scope(self, principal: PrincipalBinding, resource_id: UUID) -> None:
+        if self._resource_scopes.get(resource_id) != principal.resource_scope:
+            raise AgentFlowServiceError(404, "RESOURCE_OUT_OF_SCOPE", "Resource not found", "Kayıt erişim kapsamında değil.")
+
+    async def _assert_record_access(
+        self, principal: PrincipalBinding, company_id: int, model: str, res_id: int,
+    ) -> None:
+        if not await self.odoo.can_read_record(principal, company_id, model=model, res_id=res_id):
+            raise AgentFlowServiceError(403, "ODOO_RECORD_ACCESS_DENIED", "Odoo record access denied", "Odoo kaydına erişim yetkiniz bulunmuyor.")
+
+    async def _check_cached_access(self, principal: PrincipalBinding, cached: Any) -> None:
+        if isinstance(cached, AgentRun):
+            await self._assert_run_access(principal, cached)
+        elif isinstance(cached, ActionProposal):
+            await self._assert_proposal_access(principal, cached)
+        elif isinstance(cached, ExecutionJob):
+            await self.get_execution(principal, cached.job_id)
+        elif isinstance(cached, IngestJobRecord):
+            self.get_ingest_job(principal, cached.job_id)
+        elif isinstance(cached, AgentThread):
+            self.get_thread(principal, cached.thread_id)
+        elif isinstance(cached, ReconcileDocumentsResponse):
+            self.policy.assert_company_access(principal, cached.company_id)
+        elif isinstance(cached, tuple):
+            for value in cached:
+                await self._check_cached_access(principal, value)
 
     # ------------------------------------------------------------------
     # Threads
@@ -239,12 +270,13 @@ class AgentFlowService:
         self.policy.assert_company_access(principal, req.company_id)
         await self.odoo.verify_identity(principal, req.company_id)
         digest, cached = self._check_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route="POST:/v1/threads",
             idempotency_key=idempotency_key,
             payload=req.model_dump(mode="json"),
         )
         if cached is not None:
+            await self._check_cached_access(principal, cached)
             return cached
         thread = AgentThread(
             owner=principal.subject,
@@ -252,9 +284,10 @@ class AgentFlowService:
             title=req.title,
         )
         self._threads[thread.thread_id] = thread
+        self._resource_scopes[thread.thread_id] = principal.resource_scope
         assert idempotency_key is not None
         self._save_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route="POST:/v1/threads",
             idempotency_key=idempotency_key,
             digest=digest,
@@ -266,6 +299,7 @@ class AgentFlowService:
         thread = self._threads.get(thread_id)
         if thread is None or thread.owner != principal.subject:
             raise AgentFlowServiceError(404, "THREAD_NOT_FOUND", "Thread not found", "Oturum bulunamadı.")
+        self._assert_resource_scope(principal, thread_id)
         self.policy.assert_company_access(principal, thread.company_id)
         return thread
 
@@ -286,7 +320,7 @@ class AgentFlowService:
         tp = ensure_traceparent(traceparent)
         trace_id = extract_trace_id(tp)
         digest, cached = self._check_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route="POST:/v1/documents/ingest",
             idempotency_key=idempotency_key,
             payload={
@@ -296,6 +330,7 @@ class AgentFlowService:
             },
         )
         if cached is not None:
+            await self._check_cached_access(principal, cached)
             return cached
         job = await self.bridge.ingest_document(
             principal=principal,
@@ -308,7 +343,7 @@ class AgentFlowService:
         )
         assert idempotency_key is not None
         self._save_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route="POST:/v1/documents/ingest",
             idempotency_key=idempotency_key,
             digest=digest,
@@ -317,7 +352,7 @@ class AgentFlowService:
         return job
 
     def get_ingest_job(self, principal: PrincipalBinding, job_id: UUID) -> IngestJobRecord:
-        job = self.bridge.get_job(job_id)
+        job = self.bridge.get_job(principal, job_id)
         if job is None:
             raise AgentFlowServiceError(404, "INGEST_JOB_NOT_FOUND", "Job not found", "Belge işi bulunamadı.")
         self.policy.assert_company_access(principal, job.company_id)
@@ -333,12 +368,13 @@ class AgentFlowService:
     ) -> ReconcileDocumentsResponse:
         tp = ensure_traceparent(traceparent)
         digest, cached = self._check_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route="POST:/v1/documents/reconcile",
             idempotency_key=idempotency_key,
             payload={"company_id": company_id},
         )
         if cached is not None:
+            await self._check_cached_access(principal, cached)
             return cached
         res = await self.bridge.reconcile_odoo_attachments(
             principal=principal,
@@ -347,7 +383,7 @@ class AgentFlowService:
         )
         assert idempotency_key is not None
         self._save_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route="POST:/v1/documents/reconcile",
             idempotency_key=idempotency_key,
             digest=digest,
@@ -387,12 +423,13 @@ class AgentFlowService:
         trace_id = extract_trace_id(tp)
 
         digest, cached = self._check_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route="POST:/v1/runs",
             idempotency_key=idempotency_key,
             payload=req.model_dump(mode="json"),
         )
         if cached is not None:
+            await self._check_cached_access(principal, cached)
             return cached
 
         thread: AgentThread | None = None
@@ -416,6 +453,7 @@ class AgentFlowService:
             trace_id=trace_id,
         )
         self._runs[run.run_id] = run
+        self._resource_scopes[run.run_id] = principal.resource_scope
         self._run_requests[run.run_id] = req
         ckpts: list[AgentCheckpoint] = []
         self._checkpoints[run.run_id] = ckpts
@@ -432,11 +470,12 @@ class AgentFlowService:
         )
         for cit in run.citations:
             self._citations_by_id[cit.citation_id] = (run.company_id, cit)
+            self._resource_scopes[cit.citation_id] = principal.resource_scope
 
         self._runs[run.run_id] = run
         assert idempotency_key is not None
         self._save_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route="POST:/v1/runs",
             idempotency_key=idempotency_key,
             digest=digest,
@@ -453,7 +492,7 @@ class AgentFlowService:
         idempotency_key: str | None,
         traceparent: str | None = None,
     ) -> AgentRun:
-        run = self.get_run(principal, run_id)
+        run = await self.get_run(principal, run_id)
         if run.owner != principal.subject:
             raise AgentFlowServiceError(
                 403,
@@ -470,12 +509,13 @@ class AgentFlowService:
             )
 
         digest, cached = self._check_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route=f"POST:/v1/runs/{run_id}/clarify",
             idempotency_key=idempotency_key,
             payload=clarification.model_dump(mode="json"),
         )
         if cached is not None:
+            await self._check_cached_access(principal, cached)
             return cached
 
         # Resolve option_id -> entity_id if option was chosen
@@ -511,11 +551,12 @@ class AgentFlowService:
         )
         for cit in run.citations:
             self._citations_by_id[cit.citation_id] = (run.company_id, cit)
+            self._resource_scopes[cit.citation_id] = principal.resource_scope
 
         self._runs[run_id] = run
         assert idempotency_key is not None
         self._save_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route=f"POST:/v1/runs/{run_id}/clarify",
             idempotency_key=idempotency_key,
             digest=digest,
@@ -523,19 +564,35 @@ class AgentFlowService:
         )
         return run
 
-    def get_run(self, principal: PrincipalBinding, run_id: UUID) -> AgentRun:
+    async def get_run(self, principal: PrincipalBinding, run_id: UUID) -> AgentRun:
         run = self._runs.get(run_id)
         if run is None:
             raise AgentFlowServiceError(404, "RUN_NOT_FOUND", "Run not found", "Çalışma bulunamadı.")
-        self.policy.assert_company_access(principal, run.company_id)
+        await self._assert_run_access(principal, run)
         return run
 
-    def get_run_events(self, principal: PrincipalBinding, run_id: UUID) -> list[RunEvent]:
-        self.get_run(principal, run_id)
+    async def _assert_run_access(self, principal: PrincipalBinding, run: AgentRun) -> None:
+        if run.owner != principal.subject:
+            raise AgentFlowServiceError(404, "RUN_NOT_FOUND", "Run not found", "Çalışma bulunamadı.")
+        self._assert_resource_scope(principal, run.run_id)
+        self.policy.assert_company_access(principal, run.company_id)
+        records = {(record.model, record.res_id) for record in run.erp_records}
+        for trace in run.tool_traces:
+            for ref in trace.erp_record_refs:
+                model, _, record_id = ref.partition(":")
+                if model != "mail.activity" and record_id.isdecimal():
+                    records.add((model, int(record_id)))
+        for model, res_id in sorted(records):
+            await self._assert_record_access(principal, run.company_id, model, res_id)
+        for citation in run.citations:
+            await self._assert_citation_access(principal, run.company_id, citation)
+
+    async def get_run_events(self, principal: PrincipalBinding, run_id: UUID) -> list[RunEvent]:
+        await self.get_run(principal, run_id)
         return list(self._events.get(run_id, []))
 
-    def get_run_checkpoints(self, principal: PrincipalBinding, run_id: UUID) -> list[AgentCheckpoint]:
-        self.get_run(principal, run_id)
+    async def get_run_checkpoints(self, principal: PrincipalBinding, run_id: UUID) -> list[AgentCheckpoint]:
+        await self.get_run(principal, run_id)
         return list(self._checkpoints.get(run_id, []))
 
     async def get_citation_preview(
@@ -548,29 +605,21 @@ class AgentFlowService:
         entry = self._citations_by_id.get(citation_id)
         if entry is None:
             raise AgentFlowServiceError(404, "CITATION_NOT_FOUND", "Citation not found", "Atıf bulunamadı.")
+        self._assert_resource_scope(principal, citation_id)
         company_id, cit = entry
         self.policy.assert_company_access(principal, company_id)
-
-        # Late-binding live Odoo ACL check even on page preview!
-        if cit.linked_odoo_model and cit.linked_odoo_res_id is not None:
-            allowed = await self.odoo.can_read_record(
-                principal,
-                company_id,
-                model=cit.linked_odoo_model,
-                res_id=cit.linked_odoo_res_id,
-            )
-            if not allowed:
-                raise AgentFlowServiceError(
-                    403,
-                    "LATE_BINDING_ACL_DENIED",
-                    "Linked Odoo record access denied",
-                    "Atfın bağlı olduğu Odoo kaydına erişim yetkiniz bulunmuyor.",
-                )
+        await self._assert_citation_access(principal, company_id, cit)
         return await self.ragflow.fetch_citation_preview(
             bearer_token=principal.ragflow_token,
             citation_id=citation_id,
             traceparent=traceparent,
         )
+
+    async def _assert_citation_access(
+        self, principal: PrincipalBinding, company_id: int, citation: EvidenceCitation,
+    ) -> None:
+        if not await self.bridge.can_read_source(principal, company_id, citation.source_id):
+            raise AgentFlowServiceError(403, "LATE_BINDING_ACL_DENIED", "Linked Odoo record access denied", "Atfın bağlı olduğu Odoo kaydına erişim yetkiniz bulunmuyor.")
 
     # ------------------------------------------------------------------
     # HITL Proposals, Four-Eyes Approvals & Durable Execution
@@ -636,7 +685,7 @@ class AgentFlowService:
         has_flagged = False
         linked_run: AgentRun | None = None
         if run_id is not None:
-            linked_run = self.get_run(principal, run_id)
+            linked_run = await self.get_run(principal, run_id)
             if linked_run.company_id != company_id:
                 raise AgentFlowServiceError(
                     422,
@@ -647,16 +696,17 @@ class AgentFlowService:
             rag_corpus_id = linked_run.rag_corpus_id
             rag_snapshot_id = linked_run.rag_snapshot_id
 
+        allowed_citations = {citation.citation_id: citation for citation in linked_run.citations} if linked_run else {}
         for cid in citation_ids:
-            entry = self._citations_by_id.get(cid)
-            if entry is None or entry[0] != company_id:
+            citation = allowed_citations.get(cid)
+            if citation is None:
                 raise AgentFlowServiceError(
                     422,
                     "UNKNOWN_CITATION_ID",
                     "Citation not found in company scope",
                     f"Atıf doğrulanamadı veya şirket kapsamı dışında: {cid}",
                 )
-            if "needs_review" in entry[1].quality_flags:
+            if "needs_review" in citation.quality_flags:
                 has_flagged = True
 
         evidence_refs = EvidenceRefs(
@@ -691,12 +741,13 @@ class AgentFlowService:
         trace_id = extract_trace_id(tp)
 
         digest_idem, cached = self._check_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route="POST:/v1/proposals",
             idempotency_key=idempotency_key,
             payload=req.model_dump(mode="json"),
         )
         if cached is not None:
+            await self._check_cached_access(principal, cached)
             return cached
 
         (
@@ -768,6 +819,7 @@ class AgentFlowService:
             updated_at=now,
         )
         self._proposals[proposal.proposal_id] = proposal
+        self._resource_scopes[proposal.proposal_id] = principal.resource_scope
         self._record_audit(
             proposal.proposal_id,
             principal.subject,
@@ -776,7 +828,7 @@ class AgentFlowService:
         )
         assert idempotency_key is not None
         self._save_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route="POST:/v1/proposals",
             idempotency_key=idempotency_key,
             digest=digest_idem,
@@ -793,7 +845,7 @@ class AgentFlowService:
         idempotency_key: str | None,
         traceparent: str | None = None,
     ) -> ActionProposal:
-        existing = self.get_proposal(principal, proposal_id)
+        existing = await self.get_proposal(principal, proposal_id)
         if existing.owner != principal.subject:
             raise AgentFlowServiceError(
                 403,
@@ -810,12 +862,13 @@ class AgentFlowService:
             )
 
         digest_idem, cached = self._check_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route=f"POST:/v1/proposals/{proposal_id}/revisions",
             idempotency_key=idempotency_key,
             payload=req.model_dump(mode="json"),
         )
         if cached is not None:
+            await self._check_cached_access(principal, cached)
             return cached
 
         new_citations = (
@@ -846,6 +899,7 @@ class AgentFlowService:
             requested_policy=existing.approval_policy,
         )
 
+        self._assert_current_proposal(existing)
         new_version = existing.version + 1
         sig = self.policy.sign_proposal_payload(
             company_id=existing.company_id,
@@ -883,7 +937,7 @@ class AgentFlowService:
         self._record_audit(proposal_id, principal.subject, "REVISED", f"v{new_version}")
         assert idempotency_key is not None
         self._save_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route=f"POST:/v1/proposals/{proposal_id}/revisions",
             idempotency_key=idempotency_key,
             digest=digest_idem,
@@ -891,21 +945,47 @@ class AgentFlowService:
         )
         return updated
 
-    def get_proposal(self, principal: PrincipalBinding, proposal_id: UUID) -> ActionProposal:
+    def _assert_current_proposal(self, proposal: ActionProposal) -> None:
+        current = self._proposals[proposal.proposal_id]
+        if current is not proposal or current.status != "PENDING" or current.expires_at <= utc_now():
+            raise AgentFlowServiceError(409, "PROPOSAL_CHANGED", "Proposal changed", "Öneri değişti, karara bağlandı veya süresi doldu. Güncel sürümü yeniden inceleyin.")
+
+    async def _assert_proposal_access(self, principal: PrincipalBinding, proposal: ActionProposal) -> None:
+        self._assert_resource_scope(principal, proposal.proposal_id)
+        self.policy.assert_company_access(principal, proposal.company_id)
+        await self._assert_record_access(principal, proposal.company_id, proposal.target_model, proposal.target_id)
+        await self._assert_proposal_evidence(principal, proposal)
+
+    async def _validate_execution_evidence(self, principal: PrincipalBinding, proposal: ActionProposal) -> None:
+        try:
+            await self._assert_proposal_evidence(principal, proposal)
+        except AgentFlowServiceError as exc:
+            raise PolicyViolationError(exc.status_code, exc.code, exc.title, exc.detail) from exc
+
+    async def _assert_proposal_evidence(self, principal: PrincipalBinding, proposal: ActionProposal) -> None:
+        for citation_id in proposal.evidence_refs.citation_ids:
+            entry = self._citations_by_id.get(citation_id)
+            if entry is None or entry[0] != proposal.company_id:
+                raise AgentFlowServiceError(403, "CITATION_UNAVAILABLE", "Citation unavailable", "Önerinin kanıtına erişilemiyor.")
+            self._assert_resource_scope(principal, citation_id)
+            await self._assert_citation_access(principal, proposal.company_id, entry[1])
+
+    async def get_proposal(self, principal: PrincipalBinding, proposal_id: UUID) -> ActionProposal:
         proposal = self._proposals.get(proposal_id)
         if proposal is None:
             raise AgentFlowServiceError(404, "PROPOSAL_NOT_FOUND", "Proposal not found", "Öneri bulunamadı.")
-        self.policy.assert_company_access(principal, proposal.company_id)
-        if proposal.status == "PENDING" and proposal.expires_at <= utc_now():
-            proposal = proposal.model_copy(update={"status": "EXPIRED"})
-            self._proposals[proposal_id] = proposal
+        await self._assert_proposal_access(principal, proposal)
+        if proposal is self._proposals[proposal_id] and proposal.status == "PENDING" and proposal.expires_at <= utc_now():
+            return proposal.model_copy(update={"status": "EXPIRED"})
         return proposal
 
-    def list_pending_approvals(self, principal: PrincipalBinding) -> list[ActionProposal]:
+    async def list_pending_approvals(self, principal: PrincipalBinding) -> list[ActionProposal]:
         now = utc_now()
         visible: list[ActionProposal] = []
-        for p in self._proposals.values():
-            if p.company_id not in principal.approve_companies:
+        for p in list(self._proposals.values()):
+            if p.company_id not in principal.approve_companies or p.company_id not in principal.companies:
+                continue
+            if self._resource_scopes.get(p.proposal_id) != principal.resource_scope:
                 continue
             if p.status != "PENDING" or p.expires_at <= now:
                 continue
@@ -913,7 +993,12 @@ class AgentFlowService:
                 p.owner == principal.subject or p.owner_odoo_uid == principal.odoo_uid
             ):
                 continue
-            visible.append(p)
+            try:
+                await self._assert_proposal_access(principal, p)
+            except AgentFlowServiceError:
+                continue
+            if self._proposals[p.proposal_id] is p and p.status == "PENDING" and p.expires_at > utc_now():
+                visible.append(p)
         visible.sort(key=lambda x: x.created_at)
         return visible
 
@@ -932,15 +1017,16 @@ class AgentFlowService:
         trace_id = extract_trace_id(tp)
 
         digest_idem, cached = self._check_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route=f"POST:/v1/proposals/{proposal_id}/approve",
             idempotency_key=idempotency_key,
             payload=req.model_dump(mode="json"),
         )
         if cached is not None:
+            await self._check_cached_access(principal, cached)
             return cached
 
-        proposal = self.get_proposal(principal, proposal_id)
+        proposal = await self.get_proposal(principal, proposal_id)
         await self.odoo.verify_identity(principal, proposal.company_id)
         # Re-verify approver can actually read target Odoo record right now!
         await self.odoo.get_record_snapshot(
@@ -951,6 +1037,7 @@ class AgentFlowService:
         )
 
         self.policy.verify_approval(proposal=proposal, approver=principal, request=req)
+        self._assert_current_proposal(proposal)
 
         decision = ApprovalDecision(
             proposal_id=proposal.proposal_id,
@@ -993,7 +1080,7 @@ class AgentFlowService:
         result = (self._proposals[proposal.proposal_id], self._jobs[job.job_id])
         assert idempotency_key is not None
         self._save_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route=f"POST:/v1/proposals/{proposal_id}/approve",
             idempotency_key=idempotency_key,
             digest=digest_idem,
@@ -1014,20 +1101,22 @@ class AgentFlowService:
         trace_id = extract_trace_id(tp)
 
         digest_idem, cached = self._check_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route=f"POST:/v1/proposals/{proposal_id}/reject",
             idempotency_key=idempotency_key,
             payload=req.model_dump(mode="json"),
         )
         if cached is not None:
+            await self._check_cached_access(principal, cached)
             return cached
 
-        proposal = self.get_proposal(principal, proposal_id)
+        proposal = await self.get_proposal(principal, proposal_id)
         self.policy.assert_company_access(principal, proposal.company_id, require_approve=True)
         if proposal.status != "PENDING":
             raise PolicyViolationError(409, "PROPOSAL_NOT_PENDING", "Proposal not pending", "Öneri beklemede değil.")
         if req.version != proposal.version or req.digest != proposal.digest:
             raise PolicyViolationError(409, "PROPOSAL_DIGEST_MISMATCH", "Digest mismatch", "Öneri özeti değişmiş.")
+        self._assert_current_proposal(proposal)
         if proposal.approval_policy == "four_eyes" and (
             principal.subject == proposal.owner or principal.odoo_uid == proposal.owner_odoo_uid
         ):
@@ -1061,7 +1150,7 @@ class AgentFlowService:
 
         assert idempotency_key is not None
         self._save_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route=f"POST:/v1/proposals/{proposal_id}/reject",
             idempotency_key=idempotency_key,
             digest=digest_idem,
@@ -1078,7 +1167,10 @@ class AgentFlowService:
                 )
             proposal = self._proposals[job.proposal_id]
             decision = self._decisions.get((proposal.proposal_id, job.version))
-            return await self.worker.process_job(job=job, proposal=proposal, decision=decision)
+            return await self.worker.process_job(
+                job=job, proposal=proposal, decision=decision,
+                resource_scope=self._resource_scopes.get(proposal.proposal_id),
+            )
 
     async def process_all_queued_jobs(self) -> int:
         processed = 0
@@ -1090,11 +1182,11 @@ class AgentFlowService:
             await self.persist_state()
         return processed
 
-    def get_execution(self, principal: PrincipalBinding, job_id: UUID) -> ExecutionJob:
+    async def get_execution(self, principal: PrincipalBinding, job_id: UUID) -> ExecutionJob:
         job = self._jobs.get(job_id)
         if job is None:
             raise AgentFlowServiceError(404, "JOB_NOT_FOUND", "Execution job not found", "Yürütme işi bulunamadı.")
-        self.policy.assert_company_access(principal, job.company_id)
+        await self.get_proposal(principal, job.proposal_id)
         return job
 
     async def resolve_execution(
@@ -1106,15 +1198,16 @@ class AgentFlowService:
         idempotency_key: str | None,
     ) -> ExecutionJob:
         digest_idem, cached = self._check_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route=f"POST:/v1/executions/{job_id}/resolve",
             idempotency_key=idempotency_key,
             payload=req.model_dump(mode="json"),
         )
         if cached is not None:
+            await self._check_cached_access(principal, cached)
             return cached
 
-        job = self.get_execution(principal, job_id)
+        job = await self.get_execution(principal, job_id)
         proposal = self._proposals[job.proposal_id]
         resolved = await self.worker.resolve_by_human(
             job=job,
@@ -1124,7 +1217,7 @@ class AgentFlowService:
         )
         assert idempotency_key is not None
         self._save_idempotency(
-            actor=principal.subject,
+            principal=principal,
             route=f"POST:/v1/executions/{job_id}/resolve",
             idempotency_key=idempotency_key,
             digest=digest_idem,

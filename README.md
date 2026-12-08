@@ -12,7 +12,7 @@ Analyze Odoo records alongside revision-pinned contracts and policies. AgentFlow
 [![Human approval required](https://img.shields.io/badge/ERP%20writes-human%20approval%20required-D58C35)](#the-approval-gate)
 [![Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-555)](./LICENSE)
 
-[Start the API](#quick-start) · [See the approval gate](#the-approval-gate) · [Explore the API](#api-at-a-glance) · [Production setup](#production-configuration)
+[Start the API](#quick-start) · [See the approval gate](#the-approval-gate) · [Live Odoo test](#test-with-a-real-local-odoo-database) · [Explore the API](#api-at-a-glance)
 
 <img src="./docs/images/agentflow-overview.svg" alt="AgentFlow system map: Odoo and document evidence feed a checkpointed agent, a human-reviewed draft, and a two-person approval before ERP execution" width="100%">
 
@@ -108,7 +108,7 @@ flowchart LR
     W -->|drift or uncertain result| X[Human reconciliation]
 ```
 
-The current PostgreSQL store persists one atomic service snapshot and the worker polls queued work once per second. Run **one API process only**: multi-process deployments need row-level repositories and distributed job claiming. Compose stores GPUFlow trace files in a named volume.
+The PostgreSQL store persists one atomic service snapshot and the worker polls queued work once per second. A database lock enforces **one API process** per state database. Compose stores GPUFlow trace files in a named volume. Restored records from builds that predate tenant and ERP connection scope metadata require review and recreation in the correct scope before they can be accessed or executed.
 
 ## API at a glance
 
@@ -135,7 +135,7 @@ Browse the complete [OpenAPI 3.1 schema](./docs/openapi.v1.json). The operator c
 
 ## Production configuration
 
-Production startup requires `AGENTFLOW_ENV=production`, `AGENTFLOW_AUTH_MODE=oidc`, `AGENTFLOW_ODOO_BACKEND=live`, and `AGENTFLOW_DB_URL`. OIDC access tokens are validated through the configured provider user-info endpoint. The OIDC subject must map to an approved AgentFlow profile with Odoo user, company scopes, key reference, and DocFlow/RagFlow tokens. Supply Odoo API keys as `ODOO_API_KEY_<KEY_REF>`; use a secrets manager for real deployments.
+Production startup requires `AGENTFLOW_ENV=production`, `AGENTFLOW_AUTH_MODE=oidc`, `AGENTFLOW_ODOO_BACKEND=live`, and `AGENTFLOW_DB_URL`. OIDC access tokens are validated through the configured provider user-info endpoint. To use the console in OIDC mode, obtain an access token from the configured identity provider, enter it at `/ui`, and select an authorized company. The OIDC subject must map to an approved AgentFlow profile with Odoo user, company scopes, key reference, and DocFlow/RagFlow tokens. Supply Odoo API keys as `ODOO_API_KEY_<KEY_REF>` using your secrets manager.
 
 See [`.env.example`](./.env.example) for the configuration shape. Development tokens and passwords in Compose are local-only. Do not expose the development mode to a shared network.
 
@@ -146,6 +146,26 @@ python -m mypy src
 python -m pytest tests -v
 python scripts/export_openapi.py
 ```
+
+### Test with a real local Odoo database
+
+The live smoke test starts isolated Odoo 20 and PostgreSQL containers and loads synthetic purchase and sales records.
+
+| Check | Verified result |
+| --- | --- |
+| Vendor bill vs. purchase order | Two units billed at 125 USD against a 100 USD order price produced a 50 USD discrepancy. |
+| Sales exposure | An 80 USD open invoice was included before its due date. The order's 15% line discount was read from Odoo. |
+| Human approval and write verification | Self-approval was rejected. A second user approved the proposals, and AgentFlow verified the resulting activity and internal note by reading them back from Odoo. |
+| PostgreSQL state | The snapshot was recovered after reopening the store, and a second writer was rejected. |
+
+With Docker Desktop running, use the same GPUFlow wheel shown in [Quick start](#quick-start), then run the following in PowerShell:
+
+```powershell
+python -m pip install -e ".[dev,postgres]"
+.\scripts\test_odoo_smoke.ps1
+```
+
+The [test script](./scripts/test_odoo_smoke.ps1) uses the `agentflow-smoke` Compose project and disposable `agentflow_smoke` databases. Pass `-Project` to reuse an existing smoke project. Stop the containers with `docker compose -p agentflow-smoke stop` when finished. The smoke test covers Odoo writes and persistence on one API process.
 
 ## Türkçe
 

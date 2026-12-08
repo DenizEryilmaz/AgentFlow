@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal
+from html import unescape
 import os
 from pathlib import Path
 import re
@@ -64,6 +65,34 @@ ALLOWED_MODEL_FIELDS: dict[str, frozenset[str]] = {
         {"id", "name", "mimetype", "res_model", "res_id", "company_id", "write_date"}
     ),
 }
+
+# ORM names are separate from the normalized records returned by the emulator.
+LIVE_SNAPSHOT_FIELDS = {
+    "res.partner": "id name company_id credit_limit active write_date",
+    "account.move": "id name move_type state partner_id company_id invoice_date invoice_date_due amount_total amount_residual currency_id write_date",
+    "purchase.order": "id name partner_id company_id state currency_id write_date",
+    "sale.order": "id name partner_id company_id state amount_total currency_id write_date",
+    "ir.attachment": "id name mimetype res_model res_id company_id write_date",
+}
+
+
+def _relation_id(value: Any) -> int | None:
+    raw = value[0] if isinstance(value, list) and value else value
+    return raw if type(raw) is int and raw > 0 else None
+
+
+def _normalize_live_record(row: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(row)
+    partner = row.get("partner_id")
+    if isinstance(partner, list) and len(partner) == 2:
+        normalized["partner_name"] = partner[1]
+    for field in ("partner_id", "company_id"):
+        if field in normalized:
+            normalized[field] = _relation_id(row[field])
+    currency = row.get("currency_id")
+    if isinstance(currency, list) and len(currency) == 2:
+        normalized["currency"] = str(currency[1]).upper()
+    return normalized
 
 
 class OdooRpcError(RuntimeError):
@@ -243,21 +272,42 @@ class OdooJson2Client:
         }
         if traceparent:
             headers["traceparent"] = traceparent
-        async with httpx.AsyncClient(timeout=15.0, trust_env=False, transport=self._transport) as client:
-            resp = await client.post(
-                f"{(
-                    self.odoo_url
-                    if principal.odoo_url == "http://127.0.0.1:18069"
-                    else principal.odoo_url or self.odoo_url
-                ).rstrip('/')}/json/2/{model}/{method}",
-                headers=headers,
-                json=payload,
-            )
+        odoo_url = self.odoo_url if principal.odoo_url == "http://127.0.0.1:18069" else principal.odoo_url.rstrip("/")
+        try:
+            async with httpx.AsyncClient(timeout=15.0, trust_env=False, transport=self._transport) as client:
+                resp = await client.post(
+                    f"{odoo_url}/json/2/{model}/{method}", headers=headers, json=payload,
+                )
+        except httpx.RequestError as exc:
+            raise OdooRpcError(503, "ODOO_UNAVAILABLE", "Odoo bağlantısı kurulamadı veya zaman aşımına uğradı.") from exc
         if resp.status_code in (401, 403):
             raise OdooRpcError(403, "ODOO_ACCESS_DENIED", "Odoo erişimi reddetti.")
         if not resp.is_success:
             raise OdooRpcError(502, "ODOO_UPSTREAM_ERROR", f"Odoo RPC hatası ({resp.status_code}).")
-        return resp.json(parse_float=Decimal)
+        try:
+            return resp.json(parse_float=Decimal)
+        except ValueError as exc:
+            raise OdooRpcError(502, "INVALID_ODOO_RESPONSE", "Odoo geçerli JSON döndürmedi.") from exc
+
+    async def _read_pages(
+        self,
+        principal: PrincipalBinding,
+        company_id: int,
+        model: str,
+        domain: list[Any],
+        fields: list[str],
+    ) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        last_id = 0
+        while True:
+            page = await self._call(
+                principal, company_id, model, "search_read",
+                domain=[*domain, ["id", ">", last_id]], fields=fields, order="id asc", limit=200,
+            )
+            results.extend(page)
+            if len(page) < 200:
+                return results
+            last_id = int(page[-1]["id"])
 
     def record_url(self, model: str, res_id: int) -> str:
         return f"{self.odoo_public_url}/odoo/m-{model}/{res_id}"
@@ -286,10 +336,16 @@ class OdooJson2Client:
             "res.partner",
             "search_read",
             domain=domain,
-            fields=["id", "name", "company_id", "credit_limit", "write_date"],
+            fields=["id", "name", "company_id", "commercial_partner_id", "credit_limit", "write_date"],
             limit=20,
         )
-        return [project_allowed_fields(r, ALLOWED_MODEL_FIELDS["res.partner"]) for r in rows]
+        return [
+            {
+                **project_allowed_fields(_normalize_live_record(row), ALLOWED_MODEL_FIELDS["res.partner"]),
+                "commercial_partner_id": _relation_id(row.get("commercial_partner_id")),
+            }
+            for row in rows
+        ]
 
     async def list_overdue_invoices(
         self,
@@ -371,7 +427,9 @@ class OdooJson2Client:
         bill_id: int | None = None,
         limit: int = 50,
     ) -> tuple[list[dict[str, Any]], dict[str, Decimal]]:
-        domain: list[Any] = [["company_id", "=", company_id], ["move_type", "=", "in_invoice"]]
+        domain: list[Any] = [
+            ["company_id", "=", company_id], ["move_type", "=", "in_invoice"], ["state", "=", "posted"],
+        ]
         if partner_id is not None:
             domain.append(["partner_id", "=", partner_id])
         if bill_id is not None:
@@ -383,9 +441,62 @@ class OdooJson2Client:
             "search_read",
             domain=domain,
             fields=["id", "name", "partner_id", "invoice_date", "amount_total", "currency_id", "write_date"],
+            order="id asc",
             limit=limit,
         )
-        return [project_allowed_fields(r, ALLOWED_MODEL_FIELDS["account.move"]) for r in rows], {}
+        bills = {
+            row["id"]: project_allowed_fields(_normalize_live_record(row), ALLOWED_MODEL_FIELDS["account.move"])
+            for row in rows
+        }
+        if not bills:
+            return [], {}
+
+        lines = await self._read_pages(
+            principal, company_id, "account.move.line",
+            [["move_id", "in", list(bills)], ["display_type", "=", "product"]],
+            ["id", "move_id", "product_id", "name", "price_unit", "quantity", "product_uom_id", "purchase_line_id"],
+        )
+        product_ids = sorted({pid for line in lines if (pid := _relation_id(line.get("product_id")))})
+        po_ids = sorted({pid for line in lines if (pid := _relation_id(line.get("purchase_line_id")))})
+        products = await self._read_pages(
+            principal, company_id, "product.product", [["id", "in", product_ids]], ["id", "default_code"],
+        ) if product_ids else []
+        po_by_id: dict[int, dict[str, Any]] = {}
+        po_uom = "uom_id"
+        if po_ids:
+            po_fields = await self._call(
+                principal, company_id, "purchase.order.line", "fields_get", attributes=["type"],
+            )
+            if "uom_id" not in po_fields:
+                po_uom = "product_uom_id"
+            po_lines = await self._read_pages(
+                principal, company_id, "purchase.order.line",
+                [["id", "in", po_ids], ["company_id", "=", company_id]],
+                ["id", "product_id", "price_unit", "currency_id", po_uom],
+            )
+            po_by_id = {row["id"]: row for row in po_lines}
+        codes = {row["id"]: row.get("default_code") for row in products}
+        for bill in bills.values():
+            bill["lines"] = []
+        for line in lines:
+            move_id = _relation_id(line.get("move_id"))
+            if move_id is None or move_id not in bills:
+                continue
+            normalized_line = {
+                "product_code": codes.get(_relation_id(line.get("product_id")) or 0) or "",
+                "name": scrub_pii_text(str(line.get("name") or "")),
+                "price_unit": line["price_unit"], "quantity": line["quantity"],
+            }
+            po_line = po_by_id.get(_relation_id(line.get("purchase_line_id")) or 0)
+            if po_line and bills[move_id].get("currency") and (
+                _relation_id(po_line.get(po_uom)) is not None
+                and _relation_id(po_line.get(po_uom)) == _relation_id(line.get("product_uom_id"))
+                and _relation_id(po_line.get("product_id")) == _relation_id(line.get("product_id"))
+                and _normalize_live_record(po_line).get("currency") == bills[move_id].get("currency")
+            ):
+                normalized_line["purchase_price_unit"] = po_line["price_unit"]
+            bills[move_id]["lines"].append(normalized_line)
+        return list(bills.values()), {}
 
     async def get_sales_order_context(
         self,
@@ -411,13 +522,27 @@ class OdooJson2Client:
         )
         if not orders:
             return None, None, []
-        order = orders[0]
-        pid = order["partner_id"][0] if isinstance(order["partner_id"], list) else order["partner_id"]
-        partners = await self.search_partners(principal, company_id, partner_id=pid)
-        invs = await self.list_overdue_invoices(
-            principal, company_id, reference_date=date.today(), partner_id=pid
+        order = _normalize_live_record(orders[0])
+        pid = order["partner_id"]
+        lines = await self._read_pages(
+            principal, company_id, "sale.order.line",
+            [["order_id", "=", order["id"]], ["display_type", "=", False]], ["id", "discount"],
         )
-        return order, (partners[0] if partners else None), invs
+        if lines:
+            order["discount_pct"] = max(to_decimal(line["discount"]) for line in lines)
+        partners = await self.search_partners(principal, company_id, partner_id=pid)
+        commercial_id = partners[0].get("commercial_partner_id") or pid if partners else pid
+        if partners:
+            company = await self._call(principal, company_id, "res.company", "read", ids=[company_id], fields=["currency_id"])
+            if company:
+                partners[0]["credit_currency"] = _normalize_live_record(company[0]).get("currency")
+        invs = await self._read_pages(
+            principal, company_id, "account.move",
+            [["company_id", "=", company_id], ["state", "=", "posted"], ["move_type", "=", "out_invoice"],
+             ["commercial_partner_id", "=", commercial_id], ["amount_residual", ">", 0]],
+            ["id", "currency_id", "amount_residual"],
+        )
+        return order, (partners[0] if partners else None), [_normalize_live_record(row) for row in invs]
 
     async def list_open_activities(
         self,
@@ -446,19 +571,22 @@ class OdooJson2Client:
         model: str,
         res_id: int,
     ) -> ErpRecordSnapshot:
-        allowed = sorted(ALLOWED_MODEL_FIELDS.get(model, frozenset({"id", "name", "company_id", "write_date"})))
+        fields = LIVE_SNAPSHOT_FIELDS.get(model)
+        if fields is None:
+            raise OdooRpcError(422, "UNSUPPORTED_ODOO_MODEL", "Bu Odoo modeli desteklenmiyor.")
+        company_domain = ["company_id", "in", [False, company_id]] if model in ("res.partner", "ir.attachment") else ["company_id", "=", company_id]
         rows = await self._call(
             principal,
             company_id,
             model,
             "search_read",
-            domain=[["id", "=", res_id], ["company_id", "=", company_id]],
-            fields=allowed,
+            domain=[["id", "=", res_id], company_domain],
+            fields=fields.split(),
             limit=1,
         )
         if not rows:
             raise OdooRpcError(404, "ODOO_RECORD_NOT_FOUND", f"Odoo kaydı bulunamadı veya erişilemiyor ({model}#{res_id}).")
-        projected = project_allowed_fields(rows[0], frozenset(allowed))
+        projected = project_allowed_fields(_normalize_live_record(rows[0]), ALLOWED_MODEL_FIELDS[model])
         return ErpRecordSnapshot(
             model=model,
             res_id=res_id,
@@ -480,7 +608,11 @@ class OdooJson2Client:
         try:
             await self.get_record_snapshot(principal, company_id, model=model, res_id=res_id)
             return True
-        except (OdooRpcError, PolicyViolationError):
+        except OdooRpcError as exc:
+            if exc.status_code not in (403, 404, 422):
+                raise
+            return False
+        except PolicyViolationError:
             return False
 
     async def validate_assignee(
@@ -587,21 +719,16 @@ class OdooJson2Client:
             msg_ids = await self._call(
                 principal,
                 company_id,
-                "mail.message",
-                "create",
+                values["res_model"],
+                "message_post",
                 traceparent=traceparent,
-                vals_list=[
-                    {
-                        "model": values["res_model"],
-                        "res_id": values["res_id"],
-                        "body": values["body"],
-                        "message_type": "comment",
-                    }
-                ],
+                ids=[values["res_id"]], body=values["body"], message_type="comment",
+                subtype_xmlid="mail.mt_note",
             )
-            if not isinstance(msg_ids, list) or len(msg_ids) != 1 or not isinstance(msg_ids[0], int):
+            message_id = _relation_id(msg_ids) if not isinstance(msg_ids, list) or len(msg_ids) == 1 else None
+            if message_id is None:
                 raise OdooRpcError(502, "INVALID_CREATE_RESPONSE", "Odoo internal note yanıtı geçersiz.")
-            return "mail.message", msg_ids[0]
+            return "mail.message", message_id
 
         raise OdooRpcError(403, "UNSUPPORTED_ACTION_TYPE", f"Desteklenmeyen aksiyon tipi: {action_type}")
 
@@ -621,14 +748,15 @@ class OdooJson2Client:
                 "mail.activity",
                 "read",
                 ids=[external_id],
-                fields=["res_id", "user_id", "date_deadline", "summary"],
+                fields=["res_model", "res_id", "user_id", "date_deadline", "summary"],
             )
             if len(rows) != 1:
                 return False
             row = rows[0]
             uid = row["user_id"][0] if isinstance(row.get("user_id"), list) else row.get("user_id")
             return (
-                row.get("res_id") == expected_values.get("res_id")
+                row.get("res_model") == expected_values.get("res_model")
+                and row.get("res_id") == expected_values.get("res_id")
                 and uid == expected_values.get("user_id")
                 and str(row.get("date_deadline")) == str(expected_values.get("date_deadline"))
                 and str(row.get("summary")) == str(expected_values.get("summary"))
@@ -648,7 +776,7 @@ class OdooJson2Client:
             return (
                 row.get("model") == expected_values.get("res_model")
                 and row.get("res_id") == expected_values.get("res_id")
-                and expected_values.get("body", "") in str(row.get("body", ""))
+                and expected_values.get("body", "") in unescape(str(row.get("body", "")))
             )
         return False
 
@@ -1011,12 +1139,13 @@ class InMemoryOdooBackend:
             return None, None, []
         pid = int(selected["partner_id"])
         partners = await self.search_partners(principal, company_id, partner_id=pid)
-        invs = await self.list_overdue_invoices(
-            principal,
-            company_id,
-            reference_date=date(2026, 12, 7),
-            partner_id=pid,
-        )
+        invs = [
+            project_allowed_fields(inv, ALLOWED_MODEL_FIELDS["account.move"])
+            for inv in self.moves.values()
+            if inv["company_id"] == company_id and inv["partner_id"] == pid
+            and inv["move_type"] == "out_invoice" and inv["state"] == "posted"
+            and to_decimal(inv["amount_residual"]) > 0
+        ]
         return selected, (partners[0] if partners else None), invs
 
     async def list_open_activities(

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
+from agentflow.core.crypto import canonical_digest
 from agentflow.domain.contracts import (
     DocumentBindingRecord,
     EvidenceCitation,
@@ -34,23 +35,27 @@ class DocumentIngestBridge:
         self.ragflow = ragflow
         self._policy = PolicyEngine()
         self._bindings_by_source: dict[UUID, DocumentBindingRecord] = {}
-        self._company_corpora: dict[int, UUID] = {}
+        self._company_corpora: dict[tuple[tuple[str, str, str], int], UUID] = {}
         self._jobs: dict[UUID, IngestJobRecord] = {}
+        self._resource_scopes: dict[UUID, tuple[str, str, str]] = {}
 
-    def get_company_corpus_id(self, company_id: int) -> UUID | None:
-        return self._company_corpora.get(company_id)
+    def get_company_corpus_id(self, principal: PrincipalBinding, company_id: int) -> UUID | None:
+        return self._company_corpora.get((principal.resource_scope, company_id))
 
-    def register_external_corpus(self, company_id: int, corpus_id: UUID) -> None:
-        self._company_corpora[company_id] = corpus_id
+    def register_external_corpus(self, principal: PrincipalBinding, company_id: int, corpus_id: UUID) -> None:
+        self._company_corpora[(principal.resource_scope, company_id)] = corpus_id
 
-    def get_job(self, job_id: UUID) -> IngestJobRecord | None:
+    def get_job(self, principal: PrincipalBinding, job_id: UUID) -> IngestJobRecord | None:
+        if self._resource_scopes.get(job_id) != principal.resource_scope:
+            return None
         return self._jobs.get(job_id)
 
-    def list_bindings(self, company_id: int) -> list[DocumentBindingRecord]:
+    def list_bindings(self, principal: PrincipalBinding, company_id: int) -> list[DocumentBindingRecord]:
         return [
             b
-            for b in self._bindings_by_source.values()
+            for source_id, b in self._bindings_by_source.items()
             if b.company_id == company_id and b.active
+            and self._resource_scopes.get(source_id) == principal.resource_scope
         ]
 
     def get_binding_by_source(self, source_id: UUID) -> DocumentBindingRecord | None:
@@ -61,12 +66,14 @@ class DocumentIngestBridge:
             "bindings": self._bindings_by_source,
             "company_corpora": self._company_corpora,
             "jobs": self._jobs,
+            "resource_scopes": self._resource_scopes,
         }
 
     def restore_state(self, state: dict[str, Any]) -> None:
         self._bindings_by_source = state.get("bindings", {})
         self._company_corpora = state.get("company_corpora", {})
         self._jobs = state.get("jobs", {})
+        self._resource_scopes = state.get("resource_scopes", {})
 
     async def ingest_document(
         self,
@@ -107,6 +114,7 @@ class DocumentIngestBridge:
             trace_id=trace_id,
         )
         self._jobs[job.job_id] = job
+        self._resource_scopes[job.job_id] = principal.resource_scope
 
         rev_meta: dict[str, Any] = {
             "family_code": (req.document_family or f"COMP{req.company_id}-{req.doc_type}").upper(),
@@ -163,12 +171,13 @@ class DocumentIngestBridge:
             corpus = await self.ragflow.ensure_company_corpus(
                 bearer_token=principal.ragflow_token,
                 company_id=req.company_id,
+                scope_id=canonical_digest(principal.resource_scope)[:12],
                 docflow_base_url=self.docflow.base_url,
                 quality_policy=req.quality_policy,
                 traceparent=traceparent,
             )
             corpus_id = UUID(str(corpus["corpus_id"]))
-            self._company_corpora[req.company_id] = corpus_id
+            self.register_external_corpus(principal, req.company_id, corpus_id)
 
             sync_job = await self.ragflow.sync_packages(
                 bearer_token=principal.ragflow_token,
@@ -200,6 +209,7 @@ class DocumentIngestBridge:
                 rag_snapshot_id=snapshot_id,
             )
             self._bindings_by_source[source_id] = binding
+            self._resource_scopes[source_id] = principal.resource_scope
 
             job = job.model_copy(
                 update={
@@ -241,7 +251,10 @@ class DocumentIngestBridge:
         updated_corpora: set[UUID] = set()
 
         for source_id, binding in list(self._bindings_by_source.items()):
-            if not binding.active or binding.company_id != company_id:
+            if (
+                not binding.active or binding.company_id != company_id
+                or self._resource_scopes.get(source_id) != principal.resource_scope
+            ):
                 continue
             if binding.odoo_attachment_id is None:
                 continue
@@ -277,6 +290,26 @@ class DocumentIngestBridge:
             updated_rag_corpora=sorted(updated_corpora, key=str),
         )
 
+    async def can_read_source(self, principal: PrincipalBinding, company_id: int, source_id: UUID) -> bool:
+        binding = self._bindings_by_source.get(source_id)
+        if binding is None:
+            # External sources are filtered by RagFlow under the caller's bearer token.
+            return True
+        if (
+            not binding.active or binding.company_id != company_id
+            or self._resource_scopes.get(source_id) != principal.resource_scope
+        ):
+            return False
+        if binding.odoo_attachment_id is not None and not await self.odoo.can_read_record(
+            principal, company_id, model="ir.attachment", res_id=binding.odoo_attachment_id,
+        ):
+            return False
+        if binding.linked_odoo_model and binding.linked_odoo_res_id is not None:
+            return await self.odoo.can_read_record(
+                principal, company_id, model=binding.linked_odoo_model, res_id=binding.linked_odoo_res_id,
+            )
+        return True
+
     async def filter_citations_late_binding_acl(
         self,
         *,
@@ -288,33 +321,11 @@ class DocumentIngestBridge:
         verified: list[EvidenceCitation] = []
         for raw in raw_citations:
             source_id = UUID(str(raw["source_id"]))
+            if not await self.can_read_source(principal, company_id, source_id):
+                continue
             binding = self._bindings_by_source.get(source_id)
-            linked_model: str | None = None
-            linked_res_id: int | None = None
-
-            if binding is not None:
-                if not binding.active or binding.company_id != company_id:
-                    continue
-                if binding.odoo_attachment_id is not None:
-                    ok_att = await self.odoo.can_read_record(
-                        principal,
-                        company_id,
-                        model="ir.attachment",
-                        res_id=binding.odoo_attachment_id,
-                    )
-                    if not ok_att:
-                        continue
-                if binding.linked_odoo_model and binding.linked_odoo_res_id is not None:
-                    ok_rec = await self.odoo.can_read_record(
-                        principal,
-                        company_id,
-                        model=binding.linked_odoo_model,
-                        res_id=binding.linked_odoo_res_id,
-                    )
-                    if not ok_rec:
-                        continue
-                    linked_model = binding.linked_odoo_model
-                    linked_res_id = binding.linked_odoo_res_id
+            linked_model = binding.linked_odoo_model if binding else None
+            linked_res_id = binding.linked_odoo_res_id if binding else None
 
             cid = UUID(str(raw["citation_id"]))
             flags = list(raw.get("quality_flags") or [])

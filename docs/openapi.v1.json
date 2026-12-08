@@ -35,11 +35,7 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Readyz Readyz Get"
-                }
+                "schema": {}
               }
             }
           }
@@ -2475,6 +2471,21 @@
             },
             "type": "array",
             "title": "Line Discrepancies"
+          },
+          "compared_price_lines": {
+            "type": "integer",
+            "title": "Compared Price Lines",
+            "default": 0
+          },
+          "unverified_price_items": {
+            "type": "integer",
+            "title": "Unverified Price Items",
+            "default": 0
+          },
+          "credit_comparison_incomplete": {
+            "type": "boolean",
+            "title": "Credit Comparison Incomplete",
+            "default": false
           },
           "credit_limit": {
             "anyOf": [

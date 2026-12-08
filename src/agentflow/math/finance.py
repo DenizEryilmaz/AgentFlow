@@ -22,6 +22,7 @@ _CREDIT_LIMIT_PATTERN = re.compile(
     r"(?:kredi\s+limiti|credit\s+limit)[^0-9\n]{0,25}?(\d+(?:[.,]\d{3})*(?:[.,]\d{1,2})?)\s*(TRY|EUR|USD)",
     re.IGNORECASE,
 )
+_PERCENT_PATTERN = re.compile(r"%\s*(\d+(?:[.,]\d+)?)|(\d+(?:[.,]\d+)?)\s*%")
 
 
 def to_decimal(value: Any) -> Decimal:
@@ -77,6 +78,10 @@ def extract_policy_thresholds(quotes: list[str]) -> dict[str, Any]:
     return thresholds
 
 
+def extract_percentages(quote: str) -> set[Decimal]:
+    return {to_decimal(before or after) for before, after in _PERCENT_PATTERN.findall(quote)}
+
+
 class DeterministicFinanceCalculator:
     """Computes currency-grouped totals, overdue aging, price variances, and credit exposure."""
 
@@ -125,13 +130,18 @@ class DeterministicFinanceCalculator:
         discrepancies: list[LinePriceDiscrepancy] = []
         po_map = po_prices_by_code or {}
         contract_map = contract_prices_by_code or {}
+        compared = 0
+        unverified = 0
 
         for bill in bills:
             curr = str(bill.get("currency", "TRY")).upper()
             amt = to_decimal(bill.get("amount_total", bill.get("amount_residual", "0")))
             totals[curr] = totals.get(curr, Decimal("0")) + amt
 
-            for line in bill.get("lines", []):
+            lines = bill.get("lines") or []
+            if not lines:
+                unverified += 1
+            for line in lines:
                 code = str(line.get("product_code", "")).upper()
                 billed_price = to_decimal(line.get("price_unit", "0"))
                 qty = to_decimal(line.get("quantity", "1"))
@@ -140,11 +150,18 @@ class DeterministicFinanceCalculator:
                 if code in contract_map and contract_map[code][1] == curr:
                     ref_price = contract_map[code][0]
                     ref_source = "contract_citation"
+                elif line.get("purchase_price_unit") is not None:
+                    ref_price = to_decimal(line["purchase_price_unit"])
+                    ref_source = "purchase_order"
                 elif code in po_map:
                     ref_price = po_map[code]
                     ref_source = "purchase_order"
 
-                if ref_price is not None and billed_price != ref_price:
+                if ref_price is None:
+                    unverified += 1
+                    continue
+                compared += 1
+                if billed_price != ref_price:
                     delta = billed_price - ref_price
                     overcharge = delta * qty
                     discrepancies.append(
@@ -164,6 +181,8 @@ class DeterministicFinanceCalculator:
         return DecimalFinancialSummary(
             totals_by_currency={k: fmt_decimal(v) for k, v in sorted(totals.items())},
             line_discrepancies=discrepancies,
+            compared_price_lines=compared,
+            unverified_price_items=unverified,
         )
 
     def evaluate_sales_credit_gate(
@@ -172,35 +191,42 @@ class DeterministicFinanceCalculator:
         order: dict[str, Any],
         open_invoices: list[dict[str, Any]],
         partner_credit_limit: Decimal | None = None,
+        credit_limit_currency: str | None = None,
         max_policy_discount_pct: Decimal | None = None,
     ) -> DecimalFinancialSummary:
         order_curr = str(order.get("currency", "TRY")).upper()
         order_amt = to_decimal(order.get("amount_total", "0"))
-        discount_pct = to_decimal(order.get("discount_pct", "0"))
+        discount = order.get("discount_pct")
+        discount_pct = to_decimal(discount) if discount is not None else None
 
         open_rec = Decimal("0")
+        other_currencies: set[str] = set()
         for inv in open_invoices:
-            if str(inv.get("currency", order_curr)).upper() == order_curr:
+            currency = str(inv.get("currency") or "UNKNOWN").upper()
+            if currency == order_curr:
                 open_rec += to_decimal(inv.get("amount_residual", "0"))
+            else:
+                other_currencies.add(currency)
 
-        projected = open_rec + order_amt
+        projected = open_rec + order_amt if not other_currencies else None
+        currency_mismatch = credit_limit_currency is not None and credit_limit_currency.upper() != order_curr
         exceeded: Decimal | None = None
-        if partner_credit_limit is not None and projected > partner_credit_limit:
+        if partner_credit_limit is not None and projected is not None and not currency_mismatch and projected > partner_credit_limit:
             exceeded = projected - partner_credit_limit
 
         disc_exceeded: Decimal | None = None
-        if max_policy_discount_pct is not None and discount_pct > max_policy_discount_pct:
+        if max_policy_discount_pct is not None and discount_pct is not None and discount_pct > max_policy_discount_pct:
             disc_exceeded = discount_pct - max_policy_discount_pct
 
         return DecimalFinancialSummary(
-            totals_by_currency={order_curr: fmt_decimal(projected)},
-            overdue_invoice_count=len(open_invoices),
+            totals_by_currency={order_curr: fmt_decimal(projected)} if projected is not None else {},
+            credit_comparison_incomplete=bool(other_currencies) or currency_mismatch,
             credit_limit=fmt_decimal(partner_credit_limit) if partner_credit_limit is not None else None,
             open_receivables_total=fmt_decimal(open_rec),
             order_amount=fmt_decimal(order_amt),
-            projected_exposure=fmt_decimal(projected),
+            projected_exposure=fmt_decimal(projected) if projected is not None else None,
             credit_exceeded_by=fmt_decimal(exceeded) if exceeded is not None else None,
-            requested_discount_pct=fmt_decimal(discount_pct),
+            requested_discount_pct=fmt_decimal(discount_pct) if discount_pct is not None else None,
             max_policy_discount_pct=(
                 fmt_decimal(max_policy_discount_pct) if max_policy_discount_pct is not None else None
             ),

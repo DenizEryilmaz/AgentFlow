@@ -97,6 +97,10 @@ class PrincipalBinding(StrictModel):
     docflow_token: str = "dev-tenant-a-admin"
     ragflow_token: str = "dev-tenant-a-admin"
 
+    @property
+    def resource_scope(self) -> tuple[str, str, str]:
+        return self.tenant_id, self.odoo_url.rstrip("/"), self.odoo_database
+
 
 class ProblemDetail(StrictModel):
     type: str
@@ -198,6 +202,9 @@ class DecimalFinancialSummary(StrictModel):
     oldest_invoice_number: str | None = None
     oldest_due_date: str | None = None
     line_discrepancies: list[LinePriceDiscrepancy] = Field(default_factory=list)
+    compared_price_lines: int = 0
+    unverified_price_items: int = 0
+    credit_comparison_incomplete: bool = False
     credit_limit: str | None = None
     open_receivables_total: str | None = None
     order_amount: str | None = None
