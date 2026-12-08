@@ -144,6 +144,7 @@ See [`.env.example`](./.env.example) for the configuration shape. Development to
 ```bash
 python -m mypy src
 python -m pytest tests -v
+python -m pip install -r .github/requirements-openapi.txt
 python scripts/export_openapi.py
 ```
 

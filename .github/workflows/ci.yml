@@ -29,5 +29,6 @@ jobs:
 
       - name: Verify OpenAPI 3.1 schema export
         run: |
+          python -m pip install -r .github/requirements-openapi.txt
           python scripts/export_openapi.py
           git diff --exit-code -- docs/openapi.v1.json
