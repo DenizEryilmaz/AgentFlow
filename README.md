@@ -150,11 +150,12 @@ python scripts/export_openapi.py
 
 ### Test with a real local Odoo database
 
-The live smoke test starts isolated Odoo 20 and PostgreSQL containers and loads synthetic purchase and sales records.
+The live smoke test starts isolated Odoo 20 and PostgreSQL containers and loads synthetic purchase and sales records. It also creates 30 posted vendor bills across six synthetic vendors, with USD/EUR values and varied dates, quantities, exact matches, overcharges, undercharges, multi-line bills, and lines without a purchase-order link. AgentFlow processes each bill through the live Odoo JSON-2 API and checks the expected price deltas and unverified-line counts.
 
 | Check | Verified result |
 | --- | --- |
 | Vendor bill vs. purchase order | Two units billed at 125 USD against a 100 USD order price produced a 50 USD discrepancy. |
+| 30 payable scenarios | Exact matches, positive and negative price deltas, decimal amounts, quantities, USD/EUR, multi-line bills, and missing purchase-order links are checked through the API. |
 | Sales exposure | An 80 USD open invoice was included before its due date. The order's 15% line discount was read from Odoo. |
 | Human approval and write verification | Self-approval was rejected. A second user approved the proposals, and AgentFlow verified the resulting activity and internal note by reading them back from Odoo. |
 | PostgreSQL state | The snapshot was recovered after reopening the store, and a second writer was rejected. |
@@ -163,10 +164,10 @@ With Docker Desktop running, use the same GPUFlow wheel shown in [Quick start](#
 
 ```powershell
 python -m pip install -e ".[dev,postgres]"
-.\scripts\test_odoo_smoke.ps1
+.\scripts\test_odoo_smoke.ps1 -Project agentflow-30-smoke
 ```
 
-The [test script](./scripts/test_odoo_smoke.ps1) uses the `agentflow-smoke` Compose project and disposable `agentflow_smoke` databases. Pass `-Project` to reuse an existing smoke project. Stop the containers with `docker compose -p agentflow-smoke stop` when finished. The smoke test covers Odoo writes and persistence on one API process.
+The [test script](./scripts/test_odoo_smoke.ps1) uses disposable `agentflow_smoke` databases. Choose a dedicated name with `-Project` so this stack stays separate from other Compose projects; for the command above, stop its containers with `docker compose -p agentflow-30-smoke stop`. The smoke test covers Odoo writes and persistence on one API process.
 
 ## Türkçe
 

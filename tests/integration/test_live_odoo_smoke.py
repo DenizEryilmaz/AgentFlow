@@ -53,6 +53,33 @@ async def test_live_odoo_finance_approval_and_verified_write(tmp_path: Path, mon
         assert line["reference_source"] == "purchase_order"
         assert line["total_overcharge"] == "50.00"
 
+        scenarios = fixture.get("scenarios", [])
+        assert len(scenarios) == 30, f"Expected 30 seeded Odoo cases, got {len(scenarios)}"
+        assert len({item["bill_id"] for item in scenarios}) == 30, (
+            "Scenario bills must be distinct Odoo records"
+        )
+        for scenario in scenarios:
+            response = await client.post("/v1/runs", headers=headers("maker"), json={
+                "question": f"Check synthetic payable scenario {scenario['name']}",
+                "company_id": company_id, "playbook": "payables_contract_check",
+                "target_record_id": scenario["bill_id"],
+            })
+            assert response.status_code == 202, f"{scenario['name']}: {response.text}"
+            scenario_result = response.json()
+            assert scenario_result["status"] == "completed", scenario["name"]
+            summary = scenario_result["financial_summary"]
+            assert summary["compared_price_lines"] == scenario["compared_price_lines"], scenario["name"]
+            assert summary["unverified_price_items"] == scenario["unverified_price_items"], scenario["name"]
+            actual = sorted(
+                (item["product_code"], item["total_overcharge"], item["reference_source"])
+                for item in summary["line_discrepancies"]
+            )
+            expected = sorted(
+                (item["product_code"], item["total_overcharge"], item["reference_source"])
+                for item in scenario["expected_discrepancies"]
+            )
+            assert actual == expected, f"{scenario['name']}: expected {expected}, got {actual}"
+
         sales = await client.post("/v1/runs", headers=headers("maker"), json={
             "question": "Check open exposure and sales discount", "company_id": company_id,
             "playbook": "sales_policy_gate", "target_record_id": fixture["sale_id"],
