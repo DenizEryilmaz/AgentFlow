@@ -37,6 +37,7 @@ from agentflow.math.finance import (
     extract_policy_thresholds,
     to_decimal,
 )
+from agentflow.mcp.payables import RETRIEVE_EVIDENCE, VENDOR_BILLS, McpReadError, PayablesMcp
 from agentflow.orchestration.gpuflow_adapters import (
     AgentFlowGpuOrchestrator,
     ConstrainedLocalLlmClient,
@@ -94,6 +95,36 @@ class PlaybookStateGraph:
         self.calc = DeterministicFinanceCalculator()
         self.policy = PolicyEngine()
         self._reference_date = reference_date
+
+    def _fail_mcp_read(
+        self,
+        run: AgentRun,
+        checkpoints: list[AgentCheckpoint],
+        guard: LoopGuard,
+        emit_event: Callable[[str, dict[str, Any]], RunEvent],
+        *,
+        tool_name: str,
+        args_digest: str,
+        started: float,
+    ) -> AgentRun:
+        guard.record_step(
+            node_name="gather_erp_and_rag",
+            tool_name=tool_name,
+            args_digest=args_digest,
+            args_summary={},
+            latency_ms=(time.monotonic() - started) * 1000.0,
+            status="error",
+            note="mcp:tools/call",
+        )
+        run.status = "failed"
+        run.candidate_draft = None
+        run.tool_traces = list(guard.traces)
+        run.warnings = ["MCP_TOOL_READ_FAILED"]
+        run.answer_markdown = "Gerekli Odoo veya sözleşme verisi alınamadığı için çalışma durduruldu."
+        run.updated_at = utc_now()
+        self._save_checkpoint(run, checkpoints, "mcp_read_failed", {"tool_name": tool_name})
+        emit_event("run_failed", {"code": "MCP_TOOL_READ_FAILED", "tool_name": tool_name})
+        return run
 
     @property
     def reference_date(self) -> date:
@@ -252,6 +283,7 @@ class PlaybookStateGraph:
         sales_partner: dict[str, Any] | None = None
         open_activities: list[dict[str, Any]] = []
         primary_target: tuple[str, int] | None = None
+        payables_mcp: PayablesMcp | None = None
 
         t_erp = time.monotonic()
         if run.playbook in ("collections_receivables", "general_ops"):
@@ -285,15 +317,28 @@ class PlaybookStateGraph:
             )
 
         elif run.playbook == "payables_contract_check":
+            payables_mcp = PayablesMcp(
+                odoo=self.odoo,
+                ragflow=self.ragflow,
+                principal=principal,
+                company_id=req.company_id,
+                corpus_id=pinned_corpus_id,
+                traceparent=traceparent,
+            )
             args = {"partner_id": resolved_partner_id, "bill_id": req.target_record_id}
-            ok_exec, args_dig = guard.should_execute("odoo_get_vendor_bills_and_pos", args)
+            ok_exec, args_dig = guard.should_execute(VENDOR_BILLS, args)
             if ok_exec:
-                vendor_bills, po_prices = await self.odoo.list_vendor_bills_and_pos(
-                    principal,
-                    req.company_id,
-                    partner_id=resolved_partner_id,
-                    bill_id=req.target_record_id,
-                )
+                try:
+                    payables = await payables_mcp.vendor_bills(resolved_partner_id, req.target_record_id)
+                except McpReadError:
+                    return self._fail_mcp_read(
+                        run, checkpoints, guard, emit_event,
+                        tool_name=VENDOR_BILLS, args_digest=args_dig, started=t_erp,
+                    )
+                vendor_bills = [bill.model_dump(mode="json") for bill in payables.bills]
+                po_prices = payables.po_prices
+                if effective_as_of is None and req.target_record_id is not None and payables.bills:
+                    effective_as_of = payables.bills[0].invoice_date
             for bill in vendor_bills[:5]:
                 erp_snapshots.append(
                     await self.odoo.get_record_snapshot(
@@ -305,11 +350,13 @@ class PlaybookStateGraph:
                 resolved_partner_id = resolved_partner_id or int(vendor_bills[0]["partner_id"])
             guard.record_step(
                 node_name="gather_erp_and_rag",
-                tool_name="odoo_get_vendor_bills_and_pos",
+                tool_name=VENDOR_BILLS,
                 args_digest=args_dig,
                 args_summary=args,
                 latency_ms=(time.monotonic() - t_erp) * 1000.0,
                 erp_record_refs=[f"account.move:{b['id']}" for b in vendor_bills],
+                status="ok" if ok_exec else "deduplicated",
+                note="mcp:tools/call" if ok_exec else "",
             )
 
         elif run.playbook == "sales_policy_gate":
@@ -378,17 +425,29 @@ class PlaybookStateGraph:
                 "mode": mode,
                 "effective_date": effective_as_of.isoformat() if effective_as_of else None,
             }
-            ok_rag, rag_dig = guard.should_execute("ragflow_retrieve_evidence", rag_args)
+            ok_rag, rag_dig = guard.should_execute(RETRIEVE_EVIDENCE, rag_args)
             if ok_rag:
-                pack = await self.ragflow.retrieve(
-                    bearer_token=principal.ragflow_token,
-                    corpus_id=pinned_corpus_id,
-                    query=req.question,
-                    snapshot_id=pinned_snapshot_id,
-                    mode=mode,
-                    effective_date=effective_as_of,
-                    traceparent=traceparent,
-                )
+                if payables_mcp is None:
+                    pack = await self.ragflow.retrieve(
+                        bearer_token=principal.ragflow_token,
+                        corpus_id=pinned_corpus_id,
+                        query=req.question,
+                        snapshot_id=pinned_snapshot_id,
+                        mode=mode,
+                        effective_date=effective_as_of,
+                        traceparent=traceparent,
+                    )
+                else:
+                    try:
+                        retrieval = await payables_mcp.retrieve(
+                            req.question, pinned_snapshot_id, effective_as_of,
+                        )
+                    except McpReadError:
+                        return self._fail_mcp_read(
+                            run, checkpoints, guard, emit_event,
+                            tool_name=RETRIEVE_EVIDENCE, args_digest=rag_dig, started=t_rag,
+                        )
+                    pack = retrieval.model_dump(mode="json")
                 rag_status = str(pack.get("status", "ok"))
                 if pack.get("snapshot_id") and pinned_snapshot_id is None:
                     pinned_snapshot_id = UUID(str(pack["snapshot_id"]))
@@ -405,13 +464,18 @@ class PlaybookStateGraph:
                     rag_status = "conflict"
                 guard.record_step(
                     node_name="gather_erp_and_rag",
-                    tool_name="ragflow_retrieve_evidence",
+                    tool_name=RETRIEVE_EVIDENCE,
                     args_digest=rag_dig,
-                    args_summary={"mode": mode, "pinned_snapshot": str(pinned_snapshot_id)},
+                    args_summary={
+                        "mode": mode,
+                        "effective_date": effective_as_of.isoformat() if effective_as_of else None,
+                        "pinned_snapshot": str(pinned_snapshot_id),
+                    },
                     latency_ms=(time.monotonic() - t_rag) * 1000.0,
                     device="cuda",
                     vram_budget_mb=800,
                     citation_ids=[c.citation_id for c in verified_citations],
+                    note="mcp:tools/call" if payables_mcp is not None else "",
                 )
                 emit_event(
                     "citations_pinned",

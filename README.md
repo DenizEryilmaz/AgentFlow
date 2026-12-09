@@ -122,6 +122,12 @@ The PostgreSQL store persists one atomic service snapshot and the worker polls q
 
 Browse the complete [OpenAPI 3.1 schema](./docs/openapi.v1.json). The operator console is served at `/ui`.
 
+### MCP in the vendor bill workflow
+
+The payables workflow calls `odoo_get_vendor_bills_and_pos` and, when a RagFlow corpus is available, `ragflow_retrieve_evidence` through the official MCP Python SDK. AgentFlow runs the MCP client and server in the same process and binds both tools to the signed-in user and company for that run. The server uses the existing Odoo JSON-2 and RagFlow HTTP clients. A targeted bill uses its invoice date for contract retrieval unless an explicit as-of date was supplied.
+
+Successful calls appear in the run trace with `note: "mcp:tools/call"`. The authenticated `GET /v1/mcp/tools` route lists AgentFlow's REST tool catalog. The runtime MCP server is embedded in AgentFlow. Submitting and approving a proposal use the REST endpoints, and the existing worker performs approved Odoo writes.
+
 <details>
 <summary><strong>Security and execution boundaries</strong></summary>
 
@@ -155,7 +161,8 @@ The live smoke test starts isolated Odoo 20 and PostgreSQL containers and loads 
 | Check | Verified result |
 | --- | --- |
 | Vendor bill vs. purchase order | Two units billed at 125 USD against a 100 USD order price produced a 50 USD discrepancy. |
-| 30 payable scenarios | Exact matches, positive and negative price deltas, decimal amounts, quantities, USD/EUR, multi-line bills, and missing purchase-order links are checked through the API. |
+| 30 payable scenarios | Each bill was read through MCP against live Odoo JSON-2. The suite checks exact matches, price differences in USD/EUR, multi-line bills, and missing purchase-order links. |
+| Contract revision and verified write | With DocFlow and RagFlow available, the test picks the PDF contract revision effective on a live invoice's date, checks the cited price difference, and reads the approved activity back from Odoo. |
 | Sales exposure | An 80 USD open invoice was included before its due date. The order's 15% line discount was read from Odoo. |
 | Human approval and write verification | Self-approval was rejected. A second user approved the proposals, and AgentFlow verified the resulting activity and internal note by reading them back from Odoo. |
 | PostgreSQL state | The snapshot was recovered after reopening the store, and a second writer was rejected. |
@@ -168,6 +175,8 @@ python -m pip install -e ".[dev,postgres]"
 ```
 
 The [test script](./scripts/test_odoo_smoke.ps1) uses disposable `agentflow_smoke` databases. Choose a dedicated name with `-Project` so this stack stays separate from other Compose projects; for the command above, stop its containers with `docker compose -p agentflow-30-smoke stop`. The smoke test covers Odoo writes and persistence on one API process.
+
+For the contract revision test, install DocFlow and RagFlow from sibling checkouts with `python -m pip install -e ../docflow -e ../ragflow`. Pytest skips the contract case when the document services are unavailable.
 
 ## Türkçe
 
